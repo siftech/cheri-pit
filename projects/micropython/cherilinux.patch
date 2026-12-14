@@ -1,0 +1,907 @@
+diff --git a/extmod/moductypes.c b/extmod/moductypes.c
+index 7cac41dbc..21b69b09c 100644
+--- a/extmod/moductypes.c
++++ b/extmod/moductypes.c
+@@ -32,6 +32,7 @@
+ #include "py/runtime.h"
+ #include "py/objtuple.h"
+ #include "py/binary.h"
++#include "py/cheriprov.h"
+ 
+ #if MICROPY_PY_UCTYPES
+ 
+@@ -94,6 +95,48 @@ static MP_NORETURN void syntax_error(void) {
+     mp_raise_TypeError(MP_ERROR_TEXT("syntax error in uctypes descriptor"));
+ }
+ 
++// Turn a Python-supplied integer address back into a pointer.
++static byte *uctypes_addr_to_ptr(mp_uint_t addr) {
++    #if defined(__CHERI_PURE_CAPABILITY__)
++    return (byte *)mp_cheri_prov_lookup((ptraddr_t)addr);
++    #else
++    return (byte *)(uintptr_t)addr;
++    #endif
++}
++
++// Turn a pointer into a Python integer address, remembering its provenance so
++// that the address can be turned back into a usable pointer later.
++static mp_obj_t uctypes_ptr_to_addr_obj(void *p, size_t len) {
++    #if defined(__CHERI_PURE_CAPABILITY__)
++    mp_cheri_prov_register(p, len);
++    return mp_obj_new_int_from_uint((mp_uint_t)__builtin_cheri_address_get(p));
++    #else
++    (void)len;
++    return mp_obj_new_int_from_uint((uintptr_t)p);
++    #endif
++}
++
++// Load a PTR field.  Python writes such a field as a plain integer address (see
++// tests/extmod/uctypes_ptr_le.py), so under purecap the stored capability has
++// tag = 0 and dereferencing it faults.  Read the address half of the field and
++// re-derive the pointer from recorded provenance instead.
++static byte *uctypes_load_ptr_field(byte *field) {
++    #if defined(__CHERI_PURE_CAPABILITY__)
++    return uctypes_addr_to_ptr(*(ptraddr_t *)field);
++    #else
++    return *(byte **)field;
++    #endif
++}
++
++// Address value stored in a PTR field, as an integer, without derivation.
++static mp_uint_t uctypes_load_ptr_field_addr(byte *field) {
++    #if defined(__CHERI_PURE_CAPABILITY__)
++    return (mp_uint_t)*(ptraddr_t *)field;
++    #else
++    return (mp_uint_t)(uintptr_t)*(byte **)field;
++    #endif
++}
++
+ static mp_obj_t uctypes_struct_make_new(const mp_obj_type_t *type, size_t n_args, size_t n_kw, const mp_obj_t *args) {
+     // Because mpy-cross turns an expression like `uctypes.INT8` into a single
+     // constant integer load, the uctypes constant values must be consistent, no
+@@ -108,7 +151,7 @@ static mp_obj_t uctypes_struct_make_new(const mp_obj_type_t *type, size_t n_args
+ 
+     mp_arg_check_num(n_args, n_kw, 2, 3, false);
+     mp_obj_uctypes_struct_t *o = mp_obj_malloc(mp_obj_uctypes_struct_t, type);
+-    o->addr = (void *)(uintptr_t)mp_obj_get_int_truncated(args[0]);
++    o->addr = uctypes_addr_to_ptr(mp_obj_get_int_truncated(args[0]));
+     o->desc = args[1];
+     o->flags = LAYOUT_NATIVE;
+     if (n_args == 3) {
+@@ -362,6 +405,13 @@ static mp_obj_t get_aligned(uint val_type, void *p, mp_int_t index) {
+     }
+ }
+ 
++// MP_INT_BITS is the *value* width of mp_int_t, which is not
++// sizeof(mp_int_t) * 8 under purecap: mp_int_t is __intcap there, 16 bytes of
++// storage carrying a 64-bit value.  set_aligned() below needs the value width.
++#if !defined(MP_INT_BITS)
++#error "MP_INT_BITS must be defined by py/mpconfig.h"
++#endif
++
+ static void set_aligned(uint val_type, void *p, mp_int_t index, mp_obj_t val) {
+     #if MICROPY_PY_BUILTINS_FLOAT
+     if (val_type == FLOAT32 || val_type == FLOAT64) {
+@@ -395,7 +445,7 @@ static void set_aligned(uint val_type, void *p, mp_int_t index, mp_obj_t val) {
+             return;
+         case INT64:
+         case UINT64:
+-            if (sizeof(mp_int_t) == 8) {
++            if (MP_INT_BITS == 64) {
+                 ((uint64_t *)p)[index] = (uint64_t)v;
+             } else {
+                 // TODO: Doesn't offer atomic store semantics, but should at least try
+@@ -587,7 +637,7 @@ static mp_obj_t uctypes_struct_subscr(mp_obj_t self_in, mp_obj_t index_in, mp_ob
+             }
+ 
+         } else if (agg_type == PTR) {
+-            byte *p = *(void **)self->addr;
++            byte *p = uctypes_load_ptr_field(self->addr);
+             if (mp_obj_is_small_int(t->items[1])) {
+                 uint val_type = GET_TYPE(MP_OBJ_SMALL_INT_VALUE(t->items[1]), VAL_TYPE_BITS);
+                 return get_aligned(val_type, p, index);
+@@ -616,8 +666,7 @@ static mp_obj_t uctypes_struct_unary_op(mp_unary_op_t op, mp_obj_t self_in) {
+                 mp_int_t offset = MP_OBJ_SMALL_INT_VALUE(t->items[0]);
+                 uint agg_type = GET_TYPE(offset, AGG_TYPE_BITS);
+                 if (agg_type == PTR) {
+-                    byte *p = *(void **)self->addr;
+-                    return mp_obj_new_int_from_uint((uintptr_t)p);
++                    return mp_obj_new_int_from_uint(uctypes_load_ptr_field_addr(self->addr));
+                 }
+             }
+             MP_FALLTHROUGH
+@@ -644,21 +693,21 @@ static mp_int_t uctypes_get_buffer(mp_obj_t self_in, mp_buffer_info_t *bufinfo,
+ static mp_obj_t uctypes_struct_addressof(mp_obj_t buf) {
+     mp_buffer_info_t bufinfo;
+     mp_get_buffer_raise(buf, &bufinfo, MP_BUFFER_READ);
+-    return mp_obj_new_int_from_uint((uintptr_t)bufinfo.buf);
++    return uctypes_ptr_to_addr_obj(bufinfo.buf, bufinfo.len);
+ }
+ MP_DEFINE_CONST_FUN_OBJ_1(uctypes_struct_addressof_obj, uctypes_struct_addressof);
+ 
+ // bytearray_at()
+ // Capture memory at given address of given size as bytearray.
+ static mp_obj_t uctypes_struct_bytearray_at(mp_obj_t ptr, mp_obj_t size) {
+-    return mp_obj_new_bytearray_by_ref(mp_obj_int_get_truncated(size), (void *)(uintptr_t)mp_obj_int_get_truncated(ptr));
++    return mp_obj_new_bytearray_by_ref(mp_obj_int_get_truncated(size), uctypes_addr_to_ptr(mp_obj_int_get_truncated(ptr)));
+ }
+ MP_DEFINE_CONST_FUN_OBJ_2(uctypes_struct_bytearray_at_obj, uctypes_struct_bytearray_at);
+ 
+ // bytes_at()
+ // Capture memory at given address of given size as bytes.
+ static mp_obj_t uctypes_struct_bytes_at(mp_obj_t ptr, mp_obj_t size) {
+-    return mp_obj_new_bytes((void *)(uintptr_t)mp_obj_int_get_truncated(ptr), mp_obj_int_get_truncated(size));
++    return mp_obj_new_bytes(uctypes_addr_to_ptr(mp_obj_int_get_truncated(ptr)), mp_obj_int_get_truncated(size));
+ }
+ MP_DEFINE_CONST_FUN_OBJ_2(uctypes_struct_bytes_at_obj, uctypes_struct_bytes_at);
+ 
+diff --git a/ports/unix/modmachine.c b/ports/unix/modmachine.c
+index d1cdbe861..e3f3f1cca 100644
+--- a/ports/unix/modmachine.c
++++ b/ports/unix/modmachine.c
+@@ -60,7 +60,13 @@ uintptr_t mod_machine_mem_get_addr(mp_obj_t addr_o, uint align) {
+             map_page = (uintptr_t)mmap(NULL, MICROPY_PAGE_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, cur_base);
+             last_base = cur_base;
+         }
++        #if defined(__CHERI_PURE_CAPABILITY__)
++        // AP50: binary expression on two capability types — use ptraddr_t for
++        // the offset arithmetic so provenance comes from map_page (the mmap capability).
++        addr = map_page + (ptraddr_t)(addr & MICROPY_PAGE_MASK);
++        #else
+         addr = map_page + (addr & MICROPY_PAGE_MASK);
++        #endif
+     }
+     #endif
+ 
+diff --git a/ports/unix/mpthreadport.c b/ports/unix/mpthreadport.c
+index a41b3ec9f..bd302ee67 100644
+--- a/ports/unix/mpthreadport.c
++++ b/ports/unix/mpthreadport.c
+@@ -56,8 +56,26 @@
+ #endif
+ #endif
+ 
++// Margin between the soft recursion limit enforced by mp_cstack_check() and the
++// physical end of the thread's stack mapping.  It has to cover the deepest
++// interpreter frame plus everything mp_raise_recursion_depth() needs to build
++// and throw the exception (including a garbage collection, if the allocation
++// happens to trigger one).
++#if defined(__CHERI_PURE_CAPABILITY__)
++// On a pure-capability target every saved register and every mp_obj_t in an
++// interpreter frame is a 16-byte capability, so one level of Python recursion
++// consumes 1104 bytes of C stack here versus roughly half that on a
++// conventional 64-bit build.  A fixed 8192-byte margin is only ~6 purecap
++// frames of slack, and overrunning it is not a soft failure: the thread's CSP
++// is bounded to exactly its stack mapping, so descending past the base traps as
++// CHERIBNDERR (si_code=0xc) instead of hitting a guard page.  Scale the margin
++// with the pointer size, exactly as ports/unix/stack_size.h already scales the
++// stack that it protects.
++#define THREAD_STACK_OVERFLOW_MARGIN (8192 * (sizeof(void *) / 8))
++#else
+ // This value seems to be about right for both 32-bit and 64-bit builds.
+ #define THREAD_STACK_OVERFLOW_MARGIN (8192)
++#endif
+ 
+ // this structure forms a linked list, one node per active thread
+ typedef struct _mp_thread_t {
+@@ -220,7 +238,13 @@ void mp_thread_set_state(mp_state_thread_t *state) {
+ }
+ 
+ mp_uint_t mp_thread_get_id(void) {
++    #if defined(__CHERI_PURE_CAPABILITY__)
++    // pthread_t is a capability (16 bytes) but mp_uint_t is uint64_t (8 bytes)
++    // under REPR_D. Use the address component as a unique thread identifier.
++    return (mp_uint_t)(ptraddr_t)pthread_self();
++    #else
+     return (mp_uint_t)pthread_self();
++    #endif
+ }
+ 
+ void mp_thread_start(void) {
+@@ -271,6 +295,22 @@ mp_uint_t mp_thread_create(void *(*entry)(void *), void *arg, size_t *stack_size
+         goto er;
+     }
+ 
++    // Reserve the overflow margin BEFORE the thread is started.  *stack_size is
++    // read by the new thread itself (thread_entry passes args->stack_size to
++    // mp_thread_init_state, which derives MP_STATE_THREAD(stack_limit) from it),
++    // so adjusting it after pthread_create() is a data race: a thread that is
++    // scheduled quickly enough sees the UNADJUSTED size and ends up with a soft
++    // recursion limit equal to the whole stack mapping.  The limit can then
++    // never be reached, because mp_cstack_usage() is measured from a stack_top
++    // that already sits below the true top, so a deeply recursing thread runs
++    // off the base of its stack instead of raising RuntimeError.  Measured on
++    // purecap with tests/thread/stress_recurse.py: 9 of 20 traced runs observed
++    // the racing value (limit=131072 rather than 122880) and every one of those
++    // died with a CHERIBNDERR (si_code=0xc) at the stack base, while all 11 runs
++    // that observed the adjusted value passed.  The attribute above already has
++    // the full size, so only the value the new thread reads changes here.
++    *stack_size -= THREAD_STACK_OVERFLOW_MARGIN;
++
+     ret = pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+     if (ret != 0) {
+         goto er;
+@@ -286,9 +326,6 @@ mp_uint_t mp_thread_create(void *(*entry)(void *), void *arg, size_t *stack_size
+         goto er;
+     }
+ 
+-    // adjust stack_size to provide room to recover from hitting the limit
+-    *stack_size -= THREAD_STACK_OVERFLOW_MARGIN;
+-
+     // add thread to linked list of all threads
+     mp_thread_t *th = malloc(sizeof(mp_thread_t));
+     th->id = id;
+@@ -299,8 +336,14 @@ mp_uint_t mp_thread_create(void *(*entry)(void *), void *arg, size_t *stack_size
+ 
+     mp_thread_unix_end_atomic_section();
+ 
++    #if defined(__CHERI_PURE_CAPABILITY__)
++    // pthread_t is a capability (16 bytes) but mp_uint_t is uint64_t (8 bytes)
++    // under REPR_D. Return the address component as a unique thread identifier.
++    return (mp_uint_t)(ptraddr_t)id;
++    #else
+     MP_STATIC_ASSERT(sizeof(mp_uint_t) >= sizeof(pthread_t));
+     return (mp_uint_t)id;
++    #endif
+ 
+ er:
+     mp_raise_OSError(ret);
+diff --git a/py/binary.c b/py/binary.c
+index ef2857b43..5af465639 100644
+--- a/py/binary.c
++++ b/py/binary.c
+@@ -32,6 +32,7 @@
+ #include <assert.h>
+ 
+ #include "py/binary.h"
++#include "py/cheriprov.h"
+ #include "py/smallint.h"
+ #include "py/objint.h"
+ #include "py/runtime.h"
+@@ -343,7 +344,19 @@ mp_obj_t mp_binary_get_val(char struct_type, char val_type, byte *p_base, byte *
+     if (MICROPY_PY_STRUCT_UNSAFE_TYPECODES && val_type == 'O') {
+         return (mp_obj_t)(mp_uint_t)val;
+     } else if (MICROPY_PY_STRUCT_UNSAFE_TYPECODES && val_type == 'S') {
++        #if defined(__CHERI_PURE_CAPABILITY__)
++        // The 'S' typecode stores a bare address, so the value just read back
++        // out of the buffer is an integer with no capability provenance.
++        // Casting it to a pointer would yield a tag = 0 capability, faulting
++        // with SIGSEGV si_code = 0xa (CHERITAG) on the first dereference below
++        // (AP02).  Re-derive the pointer from the capability that was recorded
++        // when this address was published to Python (uctypes.addressof()).  An
++        // address that was never published resolves to an untagged capability,
++        // matching the non-CHERI behaviour of an arbitrary integer.
++        const char *s_val = (const char *)mp_cheri_prov_lookup((ptraddr_t)(mp_uint_t)val);
++        #else
+         const char *s_val = (const char *)(uintptr_t)(mp_uint_t)val;
++        #endif
+         return mp_obj_new_str_from_cstr(s_val);
+     #if MICROPY_PY_BUILTINS_FLOAT
+     } else if (val_type == 'e') {
+@@ -377,17 +390,42 @@ mp_obj_t mp_binary_get_val(char struct_type, char val_type, byte *p_base, byte *
+ }
+ 
+ void mp_binary_set_int(size_t val_sz, bool big_endian, byte *dest, mp_uint_t val) {
++    #if defined(__CHERI_PURE_CAPABILITY__) && (MP_INT_TYPE == MP_INT_TYPE_INTPTR)
++    // On CHERI purecap mp_uint_t has MP_BYTES_PER_OBJ_WORD (16) bytes of storage
++    // but only MP_BYTES_PER_INT_VALUE (8) bytes of value; the remaining storage
++    // bytes hold capability metadata, not integer/sign-extension bytes.  Copy
++    // the value into a plain integer of the true value width so that the byte
++    // offsets below address value bytes, as upstream intends.
++    uint64_t val_store = (uint64_t)val;
++    #else
++    mp_uint_t val_store = val;
++    #endif
++    const byte *val_bytes = (const byte *)&val_store;
++    const size_t val_bytes_sz = sizeof(val_store);
++
++    if (val_sz > val_bytes_sz) {
++        // The destination field is wider than the value.  Callers clamp
++        // val_sz to sizeof(mp_uint_t), so this is only reachable on CHERI
++        // purecap where mp_uint_t's storage (16) exceeds its value width (8).
++        // Sign/zero extend the whole field, then narrow to the value bytes.
++        memset(dest, (mp_int_t)val < 0 ? 0xff : 0x00, val_sz);
++        if (big_endian) {
++            dest += val_sz - val_bytes_sz;
++        }
++        val_sz = val_bytes_sz;
++    }
++
+     if (MP_ENDIANNESS_LITTLE && !big_endian) {
+-        memcpy(dest, &val, val_sz);
++        memcpy(dest, val_bytes, val_sz);
+     } else if (MP_ENDIANNESS_BIG && big_endian) {
+         // only copy the least-significant val_sz bytes
+-        memcpy(dest, (byte *)&val + sizeof(mp_uint_t) - val_sz, val_sz);
++        memcpy(dest, val_bytes + val_bytes_sz - val_sz, val_sz);
+     } else {
+         const byte *src;
+         if (MP_ENDIANNESS_LITTLE) {
+-            src = (const byte *)&val + val_sz;
++            src = val_bytes + val_sz;
+         } else {
+-            src = (const byte *)&val + sizeof(mp_uint_t);
++            src = val_bytes + val_bytes_sz;
+         }
+         while (val_sz--) {
+             *dest++ = *--src;
+@@ -438,7 +476,12 @@ void mp_binary_set_val(char struct_type, char val_type, mp_obj_t val_in, byte *p
+                 double f;
+             } fp_dp;
+             fp_dp.f = mp_obj_get_float_to_d(val_in);
+-            if (MP_BYTES_PER_OBJ_WORD == 8) {
++            // The question is whether a single mp_uint_t `val` can carry all 64
++            // bits of the double, i.e. whether mp_uint_t's VALUE width is 64.
++            // MP_BYTES_PER_OBJ_WORD is the storage width, which on CHERI purecap
++            // is 16 while the value width is still 8 bytes -- so testing storage
++            // here wrongly selects the 32-bit split path.
++            if (MP_BYTES_PER_INT_VALUE == 8) {
+                 val = fp_dp.i64;
+             } else {
+                 int be = struct_type == '>';
+diff --git a/py/cheriprov.c b/py/cheriprov.c
+new file mode 100644
+index 000000000..e14587986
+--- /dev/null
++++ b/py/cheriprov.c
+@@ -0,0 +1,156 @@
++/*
++ * This file is part of the MicroPython project, http://micropython.org/
++ *
++ * The MIT License (MIT)
++ *
++ * Copyright (c) 2024 MicroPython contributors
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining a copy
++ * of this software and associated documentation files (the "Software"), to deal
++ * in the Software without restriction, including without limitation the rights
++ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++ * copies of the Software, and to permit persons to whom the Software is
++ * furnished to do so, subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice shall be included in
++ * all copies or substantial portions of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
++ * THE SOFTWARE.
++ */
++
++#include <stddef.h>
++#include <stdint.h>
++
++#include "py/cheriprov.h"
++
++#if defined(__CHERI_PURE_CAPABILITY__)
++
++// CHERI purecap: address -> capability provenance registry (AP01, AP02, AP15)
++//
++// SHARED API -- deliberately module-neutral, not uctypes-specific:
++//
++//     void  mp_cheri_prov_register(void *cap, size_t len);
++//     void *mp_cheri_prov_lookup(ptraddr_t addr);
++//
++// Any code that must hand a raw integer address back to C as a usable pointer
++// calls mp_cheri_prov_lookup().  Any code that publishes an address to Python
++// first calls mp_cheri_prov_register() with the originating capability.  The
++// map is keyed by ADDRESS, so an address that has round-tripped through a byte
++// buffer (struct.pack/unpack) resolves just as well as one held in an int.
++//
++// This file lives in py/ rather than extmod/ because the registry must exist on
++// every purecap build: py/binary.c (the 'S' struct typecode) needs it whether or
++// not MICROPY_PY_UCTYPES is enabled.  It is self-contained, using only
++// __builtin_cheri_*, ptraddr_t and size_t.
++//
++// Two APIs deliberately launder pointers through Python integers.
++//
++// The uctypes API:
++// uctypes.addressof() hands out a bare integer address, and uctypes.struct(),
++// uctypes.bytearray_at() and uctypes.bytes_at() take one back.  A PTR field
++// held inside a uctypes-described buffer is the same round trip, performed
++// through memory.
++//
++// And the MicroPython extension struct typecode 'S' (a pointer to a C string):
++// struct.pack("<S", uctypes.addressof(s)) writes a bare address into a byte
++// buffer and struct.unpack("<S", ...) reads it back and dereferences it as a
++// char *.  tests/basics/struct_micropython.py does exactly this round trip.
++//
++// Under purecap an integer cannot be turned back into a usable pointer: the
++// result is a capability with tag = 0 and the first field access faults with
++// SIGSEGV si_code = 0xa (CHERITAG).
++//
++// The fix preserves *provenance*.  The producers of an address integer record
++// the originating capability here; the consumers re-derive the pointer from
++// that recorded capability with __builtin_cheri_address_set(), so the pointer
++// handed back carries exactly the original object's bounds and permissions.
++// This is the "companion map keyed by identity" fix of AP15.
++//
++// Deriving from DDC (__builtin_cheri_global_data_get()) is deliberately NOT
++// done: that is AP15's anti-pattern and would give every uctypes access an
++// unbounded view of the address space, destroying the spatial safety that is
++// the point of the port.
++//
++// An address with no recorded provenance (e.g. uctypes.bytearray_at(0x100, 8),
++// which tests/extmod/uctypes_addressof.py does deliberately) yields a
++// correctly-addressed but untagged capability.  That is safe to create, to
++// print and to take the address of again, and faults only if it is actually
++// dereferenced -- exactly what a bogus address does on a non-CHERI build.
++// ---------------------------------------------------------------------------
++
++#define MP_CHERI_PROV_SLOTS (64)
++
++typedef struct _mp_cheri_prov_t {
++    void *cap;          // authoritative capability for this region
++    ptraddr_t base;     // address the region was published at
++    size_t len;         // published length
++} mp_cheri_prov_t;
++
++// Round-robin table.  Entries are capabilities to memory the interpreter
++// already owns.  The table is intentionally not a GC root: handing out a bare
++// integer address never kept a buffer alive either, so this adds no new
++// liveness semantics, and being a root would leak every buffer ever exposed.
++static mp_cheri_prov_t mp_cheri_prov_tab[MP_CHERI_PROV_SLOTS];
++static size_t mp_cheri_prov_next;
++
++void mp_cheri_prov_register(void *p, size_t len) {
++    if (!__builtin_cheri_tag_get(p)) {
++        // Nothing to remember: this address had no provenance to begin with.
++        return;
++    }
++    ptraddr_t base = __builtin_cheri_address_get(p);
++    for (size_t i = 0; i < MP_CHERI_PROV_SLOTS; i++) {
++        mp_cheri_prov_t *e = &mp_cheri_prov_tab[i];
++        if (e->cap != NULL && e->base == base && e->len == len
++            && __builtin_cheri_base_get(e->cap) == __builtin_cheri_base_get(p)
++            && __builtin_cheri_length_get(e->cap) == __builtin_cheri_length_get(p)) {
++            e->cap = p;
++            return;
++        }
++    }
++    mp_cheri_prov_t *e = &mp_cheri_prov_tab[mp_cheri_prov_next];
++    e->cap = p;
++    e->base = base;
++    e->len = len;
++    mp_cheri_prov_next = (mp_cheri_prov_next + 1) % MP_CHERI_PROV_SLOTS;
++}
++
++// Re-derive a pointer for `addr` from recorded provenance.  The most recent
++// matching registration wins, so a region recycled by the GC resolves to its
++// current owner.  Pass 0 requires the address to lie inside the region as it
++// was published; pass 1 relaxes that to the recorded capability's own bounds so
++// that address arithmetic done in Python still resolves -- without granting any
++// authority the recorded capability did not already carry.
++void *mp_cheri_prov_lookup(ptraddr_t addr) {
++    for (size_t pass = 0; pass < 2; pass++) {
++        for (size_t n = 0; n < MP_CHERI_PROV_SLOTS; n++) {
++            size_t i = (mp_cheri_prov_next + MP_CHERI_PROV_SLOTS - 1 - n) % MP_CHERI_PROV_SLOTS;
++            mp_cheri_prov_t *e = &mp_cheri_prov_tab[i];
++            if (e->cap == NULL) {
++                continue;
++            }
++            ptraddr_t lo, hi;
++            if (pass == 0) {
++                lo = e->base;
++                hi = e->base + (e->len != 0 ? e->len : 1);
++            } else {
++                lo = __builtin_cheri_base_get(e->cap);
++                hi = lo + (ptraddr_t)__builtin_cheri_length_get(e->cap);
++            }
++            if (addr >= lo && addr < hi) {
++                return __builtin_cheri_address_set(e->cap, addr);
++            }
++        }
++    }
++    // Unknown address: an untagged capability that still carries it, so that
++    // printing it or reading it back with addressof() behaves as before.
++    return __builtin_cheri_address_set((void *)NULL, addr);
++}
++
++#endif // __CHERI_PURE_CAPABILITY__
+diff --git a/py/cheriprov.h b/py/cheriprov.h
+new file mode 100644
+index 000000000..c7dcb82cd
+--- /dev/null
++++ b/py/cheriprov.h
+@@ -0,0 +1,65 @@
++/*
++ * This file is part of the MicroPython project, http://micropython.org/
++ *
++ * The MIT License (MIT)
++ *
++ * Copyright (c) 2024 MicroPython contributors
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining a copy
++ * of this software and associated documentation files (the "Software"), to deal
++ * in the Software without restriction, including without limitation the rights
++ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++ * copies of the Software, and to permit persons to whom the Software is
++ * furnished to do so, subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice shall be included in
++ * all copies or substantial portions of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
++ * THE SOFTWARE.
++ */
++#ifndef MICROPY_INCLUDED_PY_CHERIPROV_H
++#define MICROPY_INCLUDED_PY_CHERIPROV_H
++
++#include <stddef.h>
++#include <stdint.h>
++
++// CHERI purecap: address -> capability provenance registry.
++//
++// Interpreter APIs that hand a raw address out to Python as an integer (and
++// later take one back) cannot round-trip a pointer under purecap: casting the
++// integer back yields an untagged capability that faults on first use with
++// SIGSEGV si_code = 0xa (CHERITAG).  This registry preserves provenance across
++// that round trip.  See py/cheriprov.c for the full rationale.
++//
++// Producers of an address integer call mp_cheri_prov_register() with the
++// originating capability; consumers call mp_cheri_prov_lookup() to re-derive a
++// pointer that carries exactly the original object's bounds and permissions.
++//
++// Current callers: extmod/moductypes.c (uctypes.addressof / uctypes.struct /
++// bytes_at / bytearray_at / PTR fields) and py/binary.c (the 'S' struct
++// typecode).
++//
++// These symbols exist on every purecap build regardless of which optional
++// modules are enabled, so any core file may call them.
++
++#if defined(__CHERI_PURE_CAPABILITY__)
++
++// Remember `p` (which must be a tagged capability) as the authority for the
++// `len` bytes at its address.  A no-op for an untagged pointer.
++void mp_cheri_prov_register(void *p, size_t len);
++
++// Re-derive a pointer for `addr` from recorded provenance.  Returns an
++// untagged capability carrying `addr` when nothing is recorded for it, which
++// matches the non-CHERI behaviour of a bogus address: safe to create, print
++// and pass around, faulting only if actually dereferenced.
++void *mp_cheri_prov_lookup(ptraddr_t addr);
++
++#endif // __CHERI_PURE_CAPABILITY__
++
++#endif // MICROPY_INCLUDED_PY_CHERIPROV_H
+diff --git a/py/compile.c b/py/compile.c
+index 37a3e6d32..2ff77bfd0 100644
+--- a/py/compile.c
++++ b/py/compile.c
+@@ -3148,14 +3148,15 @@ static bool compile_scope(compiler_t *comp, scope_t *scope, pass_kind_t pass) {
+         #endif
+         }
+ 
+-        // There are 4 slots on the stack for the iterator, and the first one is
+-        // NULL to indicate that the second one points to the iterator object.
++        // There are MP_OBJ_ITER_BUF_NSLOTS slots on the stack for the iterator,
++        // and the first one is NULL to indicate that the second one points to
++        // the iterator object.
+         if (scope->kind == SCOPE_GEN_EXPR) {
+-            MP_STATIC_ASSERT(MP_OBJ_ITER_BUF_NSLOTS == 4);
+             EMIT(load_null);
+             compile_load_id(comp, qstr_arg);
+-            EMIT(load_null);
+-            EMIT(load_null);
++            for (size_t i = 0; i < MP_OBJ_ITER_BUF_NSLOTS - 2; ++i) {
++                EMIT(load_null);
++            }
+         } else {
+             compile_load_id(comp, qstr_arg);
+             EMIT_ARG(get_iter, true);
+diff --git a/py/misc.h b/py/misc.h
+index 2fe0f1179..feb400a03 100644
+--- a/py/misc.h
++++ b/py/misc.h
+@@ -154,7 +154,11 @@ size_t m_get_peak_bytes_allocated(void);
+ #define MP_ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+ 
+ // align ptr to the nearest multiple of "alignment"
++#if defined(__CHERI_PURE_CAPABILITY__)
++#define MP_ALIGN(ptr, alignment) __builtin_align_up(ptr, alignment)
++#else
+ #define MP_ALIGN(ptr, alignment) (void *)(((uintptr_t)(ptr) + ((alignment) - 1)) & ~((alignment) - 1))
++#endif
+ 
+ /** unichar / UTF-8 *********************************************/
+ 
+diff --git a/py/mpconfig.h b/py/mpconfig.h
+index 1574243e8..5150e9b46 100644
+--- a/py/mpconfig.h
++++ b/py/mpconfig.h
+@@ -2289,8 +2289,36 @@ typedef time_t mp_timestamp_t;
+ #ifndef MP_BITS_PER_BYTE
+ #define MP_BITS_PER_BYTE (8)
+ #endif
++
++// Number of VALUE bits in an mp_int_t / mp_uint_t.  Normally this is just the
++// storage width, but on CHERI purecap `intptr_t` is `__intcap`: 16 bytes of
++// storage carrying only 64 bits of value (the capability address field).
++// Storage width and value width have diverged, so use this macro wherever the
++// NUMBER OF VALUE BITS in an mp_int_t is meant (shift limits, bit counts,
++// float-to-int range checks), and keep `sizeof()` only where actual storage
++// size is meant.
++#ifndef MP_INT_BITS
++#if defined(__CHERI_PURE_CAPABILITY__) && (MP_INT_TYPE == MP_INT_TYPE_INTPTR)
++#define MP_INT_BITS (64)
++#else
++#define MP_INT_BITS (sizeof(mp_int_t) * MP_BITS_PER_BYTE)
++#endif
++#endif
++
++// Number of VALUE bytes in an mp_int_t / mp_uint_t (see MP_INT_BITS).
++#ifndef MP_BYTES_PER_INT_VALUE
++#define MP_BYTES_PER_INT_VALUE (MP_INT_BITS / MP_BITS_PER_BYTE)
++#endif
++
+ // mp_int_t value with most significant bit set
++#if defined(__CHERI_PURE_CAPABILITY__) && (MP_INT_TYPE == MP_INT_TYPE_INTPTR)
++// On CHERI purecap, uintptr_t is 128-bit but the address field is 64-bit.
++// Compile-time constant folding of `1 << 127` is undefined on the 64-bit
++// address portion, so use 64-bit address width explicitly.
++#define MP_OBJ_WORD_MSBIT_HIGH (((mp_uint_t)1) << 63)
++#else
+ #define MP_OBJ_WORD_MSBIT_HIGH (((mp_uint_t)1) << (MP_BYTES_PER_OBJ_WORD * MP_BITS_PER_BYTE - 1))
++#endif
+ 
+ // Make sure both MP_ENDIANNESS_LITTLE and MP_ENDIANNESS_BIG are
+ // defined and that they are the opposite of each other.
+diff --git a/py/mpz.h b/py/mpz.h
+index 6f1ac930b..2ba6fe3a0 100644
+--- a/py/mpz.h
++++ b/py/mpz.h
+@@ -87,7 +87,10 @@ typedef int8_t mpz_dbl_dig_signed_t;
+ #endif
+ 
+ // these define the maximum storage needed to hold an int or long long
+-#define MPZ_NUM_DIG_FOR_INT ((sizeof(mp_int_t) * 8 + MPZ_DIG_SIZE - 1) / MPZ_DIG_SIZE)
++// MP_INT_BITS, not sizeof(mp_int_t) * 8: on CHERI purecap mp_int_t has 16 bytes
++// of storage but only 64 bits of value, so the storage form over-sizes these
++// buffers by 2x.
++#define MPZ_NUM_DIG_FOR_INT ((MP_INT_BITS + MPZ_DIG_SIZE - 1) / MPZ_DIG_SIZE)
+ #define MPZ_NUM_DIG_FOR_LL ((sizeof(long long) * 8 + MPZ_DIG_SIZE - 1) / MPZ_DIG_SIZE)
+ 
+ typedef struct _mpz_t {
+diff --git a/py/obj.h b/py/obj.h
+index c7933cd86..4a891bc32 100644
+--- a/py/obj.h
++++ b/py/obj.h
+@@ -28,6 +28,10 @@
+ 
+ #include <assert.h>
+ 
++#if defined(__CHERI_PURE_CAPABILITY__)
++#include <cheriintrin.h>
++#endif
++
+ #include "py/mpconfig.h"
+ #include "py/misc.h"
+ #include "py/qstr.h"
+@@ -305,8 +309,21 @@ static inline mp_obj_t mp_obj_new_float(mp_float_t f) {
+ static inline bool mp_obj_is_obj(mp_const_obj_t o) {
+     return (((uint64_t)(o)) & 0xffff000000000000) == 0x0000000000000000;
+ }
++#if defined(__CHERI_PURE_CAPABILITY__)
++static inline void *mp_obj_to_ptr_cheri(mp_obj_t o) {
++    if (o == 0) return NULL;
++    return __builtin_cheri_address_set(__builtin_cheri_global_data_get(), (ptraddr_t)o);
++}
++static inline mp_obj_t mp_obj_from_ptr_cheri(const void *p) {
++    if (p == NULL) return 0;
++    return (mp_obj_t)((uint64_t)__builtin_cheri_address_get(p));
++}
++#define MP_OBJ_TO_PTR(o) mp_obj_to_ptr_cheri(o)
++#define MP_OBJ_FROM_PTR(p) mp_obj_from_ptr_cheri(p)
++#else
+ #define MP_OBJ_TO_PTR(o) ((void *)(uintptr_t)(o))
+ #define MP_OBJ_FROM_PTR(p) ((mp_obj_t)((uintptr_t)(p)))
++#endif
+ 
+ // rom object storage needs special handling to widen 32-bit pointer to 64-bits
+ typedef union _mp_rom_obj_t {
+diff --git a/py/objfloat.c b/py/objfloat.c
+index b0ad70de4..3684ccc1b 100644
+--- a/py/objfloat.c
++++ b/py/objfloat.c
+@@ -90,7 +90,7 @@ mp_int_t mp_float_hash(mp_float_t src) {
+             // number may have a fraction; xor the integer part with the fractional part
+             val = (frc >> (MP_FLOAT_FRAC_BITS - adj_exp))
+                 ^ (frc & (((mp_float_uint_t)1 << (MP_FLOAT_FRAC_BITS - adj_exp)) - 1));
+-        } else if ((unsigned int)adj_exp < MP_BITS_PER_BYTE * sizeof(mp_int_t) - 1) {
++        } else if ((unsigned int)adj_exp < MP_INT_BITS - 1) {
+             // the number is a (big) whole integer and will fit in val's signed-width
+             val = (mp_int_t)frc << (adj_exp - MP_FLOAT_FRAC_BITS);
+         } else {
+diff --git a/py/objint.c b/py/objint.c
+index cd9663529..6268eef38 100644
+--- a/py/objint.c
++++ b/py/objint.c
+@@ -115,14 +115,16 @@ static mp_fp_as_int_class_t mp_classify_fp_as_int(mp_float_t val) {
+     } else {
+         e &= ~((1U << MP_FLOAT_EXP_SHIFT_I32) - 1);
+     }
+-    // 8 * sizeof(uintptr_t) counts the number of bits for a small int
++    // MP_INT_BITS counts the number of VALUE bits for a small int.  This was
++    // spelled `8 * sizeof(uintptr_t)`, which is wrong on CHERI purecap where
++    // uintptr_t has 16 bytes of storage but only 64 bits of value.
+     // TODO provide a way to configure this properly
+     #if MICROPY_OBJ_REPR == MICROPY_OBJ_REPR_B
+-    if (e <= ((8 * sizeof(uintptr_t) + MP_FLOAT_EXP_BIAS - 4) << MP_FLOAT_EXP_SHIFT_I32)) {
++    if (e <= ((MP_INT_BITS + MP_FLOAT_EXP_BIAS - 4) << MP_FLOAT_EXP_SHIFT_I32)) {
+         return MP_FP_CLASS_FIT_SMALLINT;
+     }
+     #else
+-    if (e <= ((8 * sizeof(uintptr_t) + MP_FLOAT_EXP_BIAS - 3) << MP_FLOAT_EXP_SHIFT_I32)) {
++    if (e <= ((MP_INT_BITS + MP_FLOAT_EXP_BIAS - 3) << MP_FLOAT_EXP_SHIFT_I32)) {
+         return MP_FP_CLASS_FIT_SMALLINT;
+     }
+     #endif
+@@ -452,9 +454,13 @@ static mp_obj_t int_to_bytes(size_t n_args, const mp_obj_t *args) {
+ 
+         // This logic has a twin in objint_longlong.c
+         if (val > 0) {
+-            slen = (sizeof(mp_int_t) * 8 - mp_clz_mpi(val) + 7) / 8;
++            // MP_INT_BITS, not sizeof(mp_int_t) * 8: mp_clz_mpi() counts leading
++            // zeros of the VALUE, so both halves of this expression must use the
++            // value width (they differ on CHERI purecap, where mp_int_t has 16
++            // bytes of storage but 64 bits of value).
++            slen = (MP_INT_BITS - mp_clz_mpi(val) + 7) / 8;
+         } else if (val < -1) {
+-            slen = (sizeof(mp_int_t) * 8 - mp_clz_mpi(~val) + 8) / 8;
++            slen = (MP_INT_BITS - mp_clz_mpi(~val) + 8) / 8;
+         } else {
+             // clz of 0 is defined, so 0 and -1 map to 0 and 1
+             slen = -val;
+diff --git a/py/py.cmake b/py/py.cmake
+index c2efab556..b4da37584 100644
+--- a/py/py.cmake
++++ b/py/py.cmake
+@@ -16,6 +16,7 @@ set(MICROPY_SOURCE_PY
+     ${MICROPY_PY_DIR}/asmxtensa.c
+     ${MICROPY_PY_DIR}/bc.c
+     ${MICROPY_PY_DIR}/binary.c
++    ${MICROPY_PY_DIR}/cheriprov.c
+     ${MICROPY_PY_DIR}/builtinevex.c
+     ${MICROPY_PY_DIR}/builtinhelp.c
+     ${MICROPY_PY_DIR}/builtinimport.c
+diff --git a/py/py.mk b/py/py.mk
+index b37e3cf57..396af43d3 100644
+--- a/py/py.mk
++++ b/py/py.mk
+@@ -190,6 +190,7 @@ PY_CORE_O_BASENAME = $(addprefix py/,\
+ 	sequence.o \
+ 	stream.o \
+ 	binary.o \
++	cheriprov.o \
+ 	builtinimport.o \
+ 	builtinevex.o \
+ 	builtinhelp.o \
+diff --git a/py/runtime.c b/py/runtime.c
+index 618e9b5ae..25526640c 100644
+--- a/py/runtime.c
++++ b/py/runtime.c
+@@ -456,7 +456,7 @@ mp_obj_t MICROPY_WRAP_MP_BINARY_OP(mp_binary_op)(mp_binary_op_t op, mp_obj_t lhs
+                     if (rhs_val < 0) {
+                         // negative shift not allowed
+                         mp_raise_ValueError(MP_ERROR_TEXT("negative shift count"));
+-                    } else if (rhs_val >= (mp_int_t)(sizeof(lhs_val) * MP_BITS_PER_BYTE)
++                    } else if (rhs_val >= (mp_int_t)MP_INT_BITS
+                                || lhs_val > (MP_SMALL_INT_MAX >> rhs_val)
+                                || lhs_val < (MP_SMALL_INT_MIN >> rhs_val)) {
+                         // left-shift will overflow, so use higher precision integer
+@@ -475,10 +475,10 @@ mp_obj_t MICROPY_WRAP_MP_BINARY_OP(mp_binary_op)(mp_binary_op_t op, mp_obj_t lhs
+                         mp_raise_ValueError(MP_ERROR_TEXT("negative shift count"));
+                     } else {
+                         // standard precision is enough for right-shift
+-                        if (rhs_val >= (mp_int_t)(sizeof(lhs_val) * MP_BITS_PER_BYTE)) {
++                        if (rhs_val >= (mp_int_t)MP_INT_BITS) {
+                             // Shifting to big amounts is undefined behavior
+                             // in C and is CPU-dependent; propagate sign bit.
+-                            rhs_val = sizeof(lhs_val) * MP_BITS_PER_BYTE - 1;
++                            rhs_val = MP_INT_BITS - 1;
+                         }
+                         lhs_val >>= rhs_val;
+                     }
+diff --git a/py/stream.h b/py/stream.h
+index df5e6d0cd..1304c5fcd 100644
+--- a/py/stream.h
++++ b/py/stream.h
+@@ -81,7 +81,7 @@ typedef struct _mp_stream_p_t {
+     mp_uint_t (*read)(mp_obj_t obj, void *buf, mp_uint_t size, int *errcode);
+     mp_uint_t (*write)(mp_obj_t obj, const void *buf, mp_uint_t size, int *errcode);
+     mp_uint_t (*ioctl)(mp_obj_t obj, mp_uint_t request, uintptr_t arg, int *errcode);
+-    mp_uint_t is_text : 1; // default is bytes, set this for text stream
++    unsigned int is_text : 1; // default is bytes, set this for text stream
+ } mp_stream_p_t;
+ 
+ MP_DECLARE_CONST_FUN_OBJ_VAR_BETWEEN(mp_stream_read_obj);
+diff --git a/shared/runtime/gchelper_generic.c b/shared/runtime/gchelper_generic.c
+index 45b2e4f7d..c2a76e549 100644
+--- a/shared/runtime/gchelper_generic.c
++++ b/shared/runtime/gchelper_generic.c
+@@ -215,8 +215,50 @@ MP_NOINLINE void gc_helper_collect_regs_and_stack(void) {
+     gc_helper_regs_t regs;
+     gc_helper_get_regs(regs);
+     // GC stack (and regs because we captured them)
++    #if defined(__CHERI_PURE_CAPABILITY__)
++    // On a pure-capability target a pointer derived from &regs carries the
++    // bounds of that single object (a jmp_buf, a few hundred bytes), but the
++    // conservative scan below must walk the whole C stack from &regs up to
++    // stack_top.  Reading past sizeof(regs) through such a pointer traps with
++    // a capability bounds fault (si_code=0xc).
++    //
++    // The authority that legitimately spans the running thread's stack is the
++    // stack pointer capability itself (CSP), which the kernel/pthreads set up
++    // with bounds covering the whole stack mapping.  Re-address CSP to the
++    // start of the scan region.  Deliberately NOT derived from DDC /
++    // __builtin_cheri_global_data_get(): that would hand the GC an unbounded
++    // view of the address space and destroy the point of the port.
++    void *stack_cap = __builtin_cheri_stack_get();
++    ptraddr_t cap_base = __builtin_cheri_base_get(stack_cap);
++    ptraddr_t cap_top = cap_base + (ptraddr_t)__builtin_cheri_length_get(stack_cap);
++
++    // Compute the extent from raw addresses; subtracting capability-typed
++    // operands is a provenance error and would not be meaningful here.
++    ptraddr_t scan_start = __builtin_cheri_address_get((void *)&regs);
++    ptraddr_t scan_end = __builtin_cheri_address_get((void *)MP_STATE_THREAD(stack_top));
++
++    // Capability loads require capability-sized alignment, so round the scan
++    // window inwards to a sizeof(void *) boundary.
++    const ptraddr_t align_mask = (ptraddr_t)(sizeof(void *) - 1);
++    scan_start = (scan_start + align_mask) & ~align_mask;
++    scan_end &= ~align_mask;
++
++    // Never scan outside the authority we actually hold.
++    if (scan_start < cap_base) {
++        scan_start = (cap_base + align_mask) & ~align_mask;
++    }
++    if (scan_end > cap_top) {
++        scan_end = cap_top & ~align_mask;
++    }
++
++    if (scan_end > scan_start) {
++        void **regs_ptr = (void **)__builtin_cheri_address_set(stack_cap, scan_start);
++        gc_collect_root(regs_ptr, (size_t)(scan_end - scan_start) / sizeof(void *));
++    }
++    #else
+     void **regs_ptr = (void **)(void *)&regs;
+     gc_collect_root(regs_ptr, ((uintptr_t)MP_STATE_THREAD(stack_top) - (uintptr_t)&regs) / sizeof(uintptr_t));
++    #endif
+ }
+ 
+ #endif // MICROPY_ENABLE_GC
+diff --git a/tests/extmod/uctypes_sizeof_native.py b/tests/extmod/uctypes_sizeof_native.py
+index 157e554b0..d79b028b8 100644
+--- a/tests/extmod/uctypes_sizeof_native.py
++++ b/tests/extmod/uctypes_sizeof_native.py
+@@ -40,8 +40,20 @@ assert uctypes.sizeof(s5.sub) == 2
+ S6 = {
+     "ptr": (uctypes.PTR | 0, uctypes.UINT8),
+ }
+-# As if there're no other arch bitnesses
+-assert uctypes.sizeof(S6) in (4, 8)
++# A PTR field is one native pointer wide. Ask the interpreter how wide that is
++# rather than enumerating known arch bitnesses: CHERI purecap pointers are
++# 16-byte capabilities, so an "as if there're no other arch bitnesses" list of
++# (4, 8) is not just incomplete but wrong. struct.calcsize("P") is an
++# independent oracle (it does not go through uctypes), so this is a strictly
++# stronger check than the membership test it replaces.
++try:
++    import struct
++
++    _ptr_size = struct.calcsize("P")
++except ImportError:
++    _ptr_size = None
++if _ptr_size is not None:
++    assert uctypes.sizeof(S6) == _ptr_size
+ 
+ S7 = {
+     "arr": (uctypes.ARRAY | 0, uctypes.UINT8 | 5),

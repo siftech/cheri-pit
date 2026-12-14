@@ -1,0 +1,147 @@
+#
+# Copyright (c) 2026 Smart Information Flow Technologies, LLC
+# SPDX-License-Identifier: MIT
+#
+# This material is based upon work supported by DARPA and NIWC PAC under Contract
+# No. N66001-25-C-4001.
+#
+# Disclaimer: Any opinions, findings and conclusions or recommendations expressed in
+# this material are those of the author(s) and do not necessarily reflect the views of
+# DARPA and NIWC PAC.
+#
+# DISTRIBUTION STATEMENT A. Approved for public release. Distribution is unlimited.
+#
+
+# projects/postgres/project.yaml — PostgreSQL 18 (REL_18_4) CHERI purecap port.
+#
+# SCOPE: a FULL WORKING PostgreSQL server. The **complete upstream pg_regress suite** — all 231
+# tests of `src/test/regress/parallel_schedule`, nothing skipped, no expected-output (.out) file
+# modified anywhere — runs against a REAL multiuser postmaster with **ZERO CHERI faults**
+# (no 0xa CHERITAG, no 0xc CHERIBNDERR, no 0xd CHERIPERM) in any backend or auxiliary process.
+# Measured 229 ok / 2 not ok / 231 from a full `make distclean` rebuild plus a FRESH initdb.
+# This SUPERSEDES both earlier milestones at the SAME pinned ref (no upstream version change):
+# the 2026-07-21 boot milestone (initdb + `postgres --single`) and the 2026-07-29 multiuser
+# milestone (33 stages / 19-test core-datatype subset). Those are now the floor, not the goal.
+#
+# Correctness cross-check, not just a green suite: a non-CHERI reference build of the SAME pinned
+# ref, run through the SAME harness, scores 231/231, and the purecap cluster's page counts now
+# MATCH that reference EXACTLY (tenk1 345, tenk1_thous_tenthous 30, pg_cast 2, tenk1_hundred 11).
+#
+# TWO KNOWN LIMITATIONS remain (both documented with their mechanism in PATCHES.md; both are
+# asserted as an explicit named XFAIL set in test.sh, so a third failure — or one of these two
+# starting to pass — FAILS the gate rather than being silently absorbed):
+#   1. `type_sanity` — the test SQL hardcodes `typbyval => typlen IN (1,2,4,8)` and
+#      `typalign IN ('c','s','i','d')`. On a purecap ABI a pointer-sized by-value type
+#      (`internal`, `pg_ddl_command`) has typlen 16 and the port's new TYPALIGN_CAP 'p'.
+#      Passing needs either editing the test's closed list (PROHIBITED) or declaring a typlen
+#      narrower than the value's real width — rejected ON MERIT, because `store_att_byval` would
+#      then write 8 of 16 bytes and drop a capability tag SILENTLY. Upstream ships no variant file.
+#   2. `vacuum` — needs 8-byte PAGE ITEM alignment (largest indexable btree value 2688 vs 2704).
+#      Raising `BTMaxItemSize` was TRIED and produced an INCOHERENT state (an accepted INSERT whose
+#      pivot high key cannot be built), so it was deliberately restored. The remaining lever is
+#      ~90 item-size sites across bufpage + 6 access methods with ~65 adjacent sites that must NOT
+#      move; a single misclassification yields silent on-disk corruption. Out of scope by user
+#      decision. Cost is correctness-neutral.
+#
+# This port also SUPERSEDES the earlier client-only PostgreSQL port: the server build
+# (`make && make install`) produces libpq + psql + all src/bin client tools too, and test.sh keeps
+# the former client smoke gate (10 stages: psql/pg_config/pg_dump/pg_restore/pg_isready/createdb/
+# pgbench/pg_amcheck + a libpq connection probe) after the server stages, so no coverage is lost.
+#
+# The metrics: block is generated DETERMINISTICALLY by the finalizer
+# (git diff --numstat vs the pinned ref, source only; test counts copied verbatim from the
+# port-notes header test: object). Never hand-authored.
+
+name: postgres
+homepage: https://www.postgresql.org/
+
+upstream:
+  repo: https://github.com/postgres/postgres.git
+  ref: "f5cc81719e6da4cbdb1f797c48b693e91018153a"  # REL_18_4
+  version: "REL_18_4"
+
+language: c
+license: PostgreSQL          # upstream's license (PostgreSQL License, a BSD/MIT-style permissive license)
+
+difficulty: high
+# The finalizer ALWAYS writes wip; only the CI docker-build gate earns 'ported' (recording the
+# tamper-evident validation block).
+status: ported
+kind: application            # a server + client toolset, not a library other ports link against
+cross_compile: false
+
+# No infra/deps scripts: all optional features disabled (no ICU/readline/zlib/perl/python/tcl/llvm).
+deps: []
+
+# Anti-patterns exercised by this port (all exist in the guide).
+#
+# The dominant one remains AP40 (pointer fields in MAP_SHARED shmem/DSM -> integer offset +
+# re-derivation from a process-local base), applied across the shared-memory, AIO, parallel-DSM,
+# shm_mq and logical-replication subsystems; AP58 is the hardware ceiling that forces it.
+#
+# The full-pg_regress push added:
+#   AP16 — a capability had to be re-derived from an ALIGNED backend-local registry because the
+#          indirect-TOAST pointer was memcpy'd to an unaligned VARDATA_EXTERNAL(p) == p+2, which
+#          clears the tag at store time (paired with AP12 at the same site).
+#   AP50 — SortSupport abbreviated keys sized by SIZEOF_DATUM (16) instead of their 64-bit payload:
+#          4 sites, a 10-byte out-of-bounds READ of a 6-byte macaddr, and `1 << (SIZEOF_DATUM*8-1)`
+#          = a 127-bit shift that silently zeroed the IPv6 family bit.
+#   AP04/AP39 — pointer-sized by-value types (`internal`, `pg_ddl_command`, typlen 16) needed a new
+#          TYPALIGN_CAP 'p' class and a whole-capability case in fetch_att/store_att_byval.
+#   AP59 — the `sizeof(void*)==8` layout family, this time in its most consequential form:
+#          MAXIMUM_ALIGNOF derived from sizeof(void *) rather than by inflating ALIGNOF_DOUBLE, and
+#          int2vector/oidvector padded to MAXALIGN.
+#   AP66 — NEW this phase: "MAXALIGN serves two unrelated jobs, and CHERI splits them" — allocator /
+#          C-struct / shmem alignment must cover a 16-byte capability, but tuple and page LAYOUT
+#          alignment need only cover the widest STORED datum (8). No fault of any kind; only up to
+#          73% on-disk index bloat surfacing as changed query plans. Split via TUPLE_ALIGNOF/
+#          TUPALIGN() (guide/src/anti-patterns-compile.md).
+#
+# The other new lesson this phase produced — core-PC symbolization (`vaddr = PC - load_bias`, NOT
+# `addr - map_start + file_offset`) — is a TOOLING lesson, not an anti-pattern, and is recorded in
+# guide/src/debugging.md rather than as an APNN. The per-test pg_regress harness technique (one
+# `pg_regress --use-existing` invocation per test so one crashing backend cannot cascade) is
+# likewise in guide/src/debugging.md.
+anti_patterns: [AP02, AP04, AP12, AP16, AP22, AP39, AP40, AP41, AP42, AP46, AP49, AP50, AP58, AP59, AP60, AP65, AP66]
+
+ported_with: cheri-pit@0.1.0
+maintainer: SIFT
+
+# Generated by the finalizer — DO NOT hand-edit.
+# files_changed/insertions/deletions: git diff --numstat f5cc81719e6..HEAD (source only; the
+#   scratch provenance doc MULTIUSER-NOTES.md and all untracked *.log/*.trace/*.out/regress-artifacts
+#   are excluded). 121 files, +4073/-1412.
+# tests_*/cheri_faults: the STAGE convention — exactly the set of stages `test.sh` gates and
+#   reports — so these numbers stay comparable across this port's milestones (the prior multiuser
+#   milestone reported 33/33 = 4 server + 19 regress + 10 client on the same convention).
+#
+#   COMPOSITION of 243 / 245:
+#        4  multiuser server stages (initdb, postmaster ready, concurrent clients, clean shutdown)
+#    + 231  pg_regress tests — the FULL upstream parallel_schedule, nothing skipped, no .out edited:
+#           **229 pass + 2 documented XFAIL** (`type_sanity`, `vacuum` — see the SCOPE comment above;
+#           asserted as a named XFAIL set, so a third failure fails the gate)
+#    +  10  client smoke stages (psql/pg_config/pg_dump/pg_restore/pg_isready/createdb/pgbench/
+#           pg_amcheck + a libpq connection probe)
+#    = 245 total, 243 passing.
+#
+#   The pg_regress headline is therefore **229 / 231** (port-notes header test: {passing:229,
+#   total:231, faults:0}); both numbers are stated here so the scope change from the prior
+#   milestone's 33/33 cannot be misread as a regression in pass rate.
+#   cheri_faults: 0 = ZERO CHERI faults (no 0xa / 0xc / 0xd) across the whole postmaster session,
+#   every backend and auxiliary process, for all 231 tests.
+metrics:
+  files_changed: 121
+  insertions: 4073
+  deletions: 1412
+  tests_passing: 243
+  tests_total: 245
+  cheri_faults: 0
+validation:
+  verdict: success
+  recipe_hash: 38bc2487a58615925821e0144eea0b3fb3b782c429bd4bc2c7c569f9e14ed248
+  validated_at: '2026-10-08T20:08:49+00:00'
+  base_image_digest: sha256:37171b9683f4398cbbad7c3c5ddfc18ae74732f4cd9fbbdd5477223c08381ea5
+  runner: gitlab-ci:job/106010
+
+# Test time limit: measured 5.1 min on Morello LLVM 1.9 in CI (Oct 2026), ~3x margin, min 15m.
+test_timeout: 20m

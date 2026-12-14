@@ -1,0 +1,1 @@
+../../plugins/cheri-pit/rules/cheri-debugging.md

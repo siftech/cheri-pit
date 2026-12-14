@@ -1,0 +1,55 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/siftech/cheri-pit/projects/schema/plan.schema.json",
+  "title": "cheri-pit porting plan",
+  "description": "Structured porting plan written by cheri-planner (MODE: plan). The supervisor READS this file to present the plan and to drive Phase 4+, instead of parsing prose. Written to _work/<name>/plan.json.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["target", "summary", "build_system", "build_command", "difficulty", "cross_compile", "scripts_created"],
+  "properties": {
+    "target": { "type": "string" },
+    "summary": { "type": "string" },
+    "build_system": { "type": "string", "description": "e.g. autoconf, cmake, meson, make, custom." },
+    "configure_flags": { "type": "array", "items": { "type": "string" } },
+    "build_command": { "type": "string" },
+    "test_command": { "type": "string" },
+    "smoke_command": { "type": "string", "description": "One short run of the purecap binary, e.g. `_work/micropython/ports/unix/build-standard/micropython -c \"print(1)\"`, with paths relative to the repo root. verify-test.sh runs it from there with `bash -c` under strace, checking for CHERI faults (its <smoke-test-command>), so it must exercise the binary and exit." },
+    "difficulty": { "enum": ["trivial", "low", "medium", "high", "very-high", "extreme"] },
+    "cross_compile": { "type": "boolean" },
+    "dependencies": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "strategy"],
+        "properties": {
+          "name": { "type": "string" },
+          "strategy": { "enum": ["in-sysroot", "infra-deps", "project-dockerfile", "disable"] }
+        }
+      }
+    },
+    "anti_patterns_expected": {
+      "type": "array",
+      "items": { "type": "string", "pattern": "^AP[0-9]{2,}$" }
+    },
+    "risks": { "type": "array", "items": { "type": "string" } },
+    "scripts_created": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "type": "string" },
+      "description": "Paths written by the planner, e.g. projects/<name>/build.sh, projects/<name>/test.sh."
+    },
+    "revision_of": {
+      "type": "string",
+      "description": "MODE:replan only — brief statement of the prior approach and why it stalled (the goal metric that stayed flat, or the systemic AP). Present iff this plan supersedes an earlier one."
+    },
+    "needs_user_decision": {
+      "type": "boolean",
+      "description": "MODE:replan only — true when the revised approach requires a human call (feature scope, behavior-changing/architectural move). The supervisor escalates BEFORE resuming when this is set."
+    },
+    "decision_question": {
+      "type": "string",
+      "description": "The specific question to put to the user when needs_user_decision is true."
+    }
+  }
+}

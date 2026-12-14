@@ -1,0 +1,1 @@
+../../plugins/cheri-pit/rules/workspace-layout.md

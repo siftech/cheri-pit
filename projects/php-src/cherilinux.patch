@@ -1,0 +1,775 @@
+diff --git a/Zend/asm/jump_arm64_aapcs_elf_gas.S b/Zend/asm/jump_arm64_aapcs_elf_gas.S
+index cefd1830d71..4aa635628db 100644
+--- a/Zend/asm/jump_arm64_aapcs_elf_gas.S
++++ b/Zend/asm/jump_arm64_aapcs_elf_gas.S
+@@ -4,6 +4,109 @@
+       (See accompanying file LICENSE_1_0.txt or copy at
+           http://www.boost.org/LICENSE_1_0.txt)
+ */
++
++#if defined(__CHERI_PURE_CAPABILITY__)
++/****************************************************************
++ * CHERI purecap (Morello) layout — capability registers (16 B) *
++ *                                                              *
++ *  Offset  Contents                                            *
++ *  0x000   d8-d9     (FPU callee-saved)                        *
++ *  0x010   d10-d11                                             *
++ *  0x020   d12-d13                                             *
++ *  0x030   d14-d15                                             *
++ *  0x040   c19       (capability callee-saved)                 *
++ *  0x050   c20                                                 *
++ *  0x060   c21                                                 *
++ *  0x070   c22                                                 *
++ *  0x080   c23                                                 *
++ *  0x090   c24                                                 *
++ *  0x0a0   c25                                                 *
++ *  0x0b0   c26                                                 *
++ *  0x0c0   c27                                                 *
++ *  0x0d0   c28                                                 *
++ *  0x0e0   c29 (FP)                                            *
++ *  0x0f0   c30 (LR)                                            *
++ *  0x100   PC  (c30 saved as return address)                   *
++ *  Total: 0x110 (272 bytes, 16-byte aligned)                   *
++ ****************************************************************/
++
++.file "jump_arm64_aapcs_elf_gas.S"
++.text
++.balign 4
++.global jump_fcontext
++.type   jump_fcontext, %function
++jump_fcontext:
++    /* prepare stack for GP + FPU */
++    sub  csp, csp, #0x110
++
++    /* save d8 - d15 (FPU callee-saved, 64-bit each) */
++    stp  d8,  d9,  [csp, #0x00]
++    stp  d10, d11, [csp, #0x10]
++    stp  d12, d13, [csp, #0x20]
++    stp  d14, d15, [csp, #0x30]
++
++    /* save c19-c28 (capability callee-saved, 16 bytes each) */
++    str  c19, [csp, #0x40]
++    str  c20, [csp, #0x50]
++    str  c21, [csp, #0x60]
++    str  c22, [csp, #0x70]
++    str  c23, [csp, #0x80]
++    str  c24, [csp, #0x90]
++    str  c25, [csp, #0xa0]
++    str  c26, [csp, #0xb0]
++    str  c27, [csp, #0xc0]
++    str  c28, [csp, #0xd0]
++
++    /* save FP and LR (capabilities) */
++    str  c29, [csp, #0xe0]
++    str  c30, [csp, #0xf0]
++
++    /* save LR as PC */
++    str  c30, [csp, #0x100]
++
++    /* store CSP (pointing to context-data) in C4 */
++    mov  c4, csp
++
++    /* restore CSP (pointing to context-data) from C0 */
++    mov  csp, c0
++
++    /* load d8 - d15 */
++    ldp  d8,  d9,  [csp, #0x00]
++    ldp  d10, d11, [csp, #0x10]
++    ldp  d12, d13, [csp, #0x20]
++    ldp  d14, d15, [csp, #0x30]
++
++    /* load c19-c28 */
++    ldr  c19, [csp, #0x40]
++    ldr  c20, [csp, #0x50]
++    ldr  c21, [csp, #0x60]
++    ldr  c22, [csp, #0x70]
++    ldr  c23, [csp, #0x80]
++    ldr  c24, [csp, #0x90]
++    ldr  c25, [csp, #0xa0]
++    ldr  c26, [csp, #0xb0]
++    ldr  c27, [csp, #0xc0]
++    ldr  c28, [csp, #0xd0]
++
++    /* load FP and LR */
++    ldr  c29, [csp, #0xe0]
++    ldr  c30, [csp, #0xf0]
++
++    /* return transfer_t from jump
++       pass transfer_t as first arg in context function
++       C0 == FCTX, C1 == DATA */
++    mov  c0, c4
++
++    /* load pc */
++    ldr  c4, [csp, #0x100]
++
++    /* restore stack from GP + FPU */
++    add  csp, csp, #0x110
++
++    ret  c4
++.size   jump_fcontext,.-jump_fcontext
++
++#else /* !__CHERI_PURE_CAPABILITY__ */
+ /*******************************************************
+  *                                                     *
+  *  -------------------------------------------------  *
+@@ -110,5 +213,8 @@ jump_fcontext:
+ 
+     ret x4
+ .size   jump_fcontext,.-jump_fcontext
++
++#endif /* __CHERI_PURE_CAPABILITY__ */
++
+ # Mark that we don't need executable stack.
+ .section .note.GNU-stack,"",%progbits
+diff --git a/Zend/asm/make_arm64_aapcs_elf_gas.S b/Zend/asm/make_arm64_aapcs_elf_gas.S
+index 66cfb2da17e..e9507a368f6 100644
+--- a/Zend/asm/make_arm64_aapcs_elf_gas.S
++++ b/Zend/asm/make_arm64_aapcs_elf_gas.S
+@@ -4,6 +4,46 @@
+       (See accompanying file LICENSE_1_0.txt or copy at
+           http://www.boost.org/LICENSE_1_0.txt)
+ */
++
++#if defined(__CHERI_PURE_CAPABILITY__)
++/****************************************************************
++ * CHERI purecap (Morello) layout — uses same frame as jump.    *
++ * Total context size: 0x110 (272 bytes).                       *
++ * PC stored at offset 0x100, LR at 0x0f0.                     *
++ ****************************************************************/
++
++.file "make_arm64_aapcs_elf_gas.S"
++.text
++.balign 4
++.global make_fcontext
++.type   make_fcontext, %function
++make_fcontext:
++    /* shift address in c0 (allocated stack) to lower 16 byte boundary */
++    alignd  c0, c0, #4
++
++    /* reserve space for context-data on context-stack */
++    sub  c0, c0, #0x110
++
++    /* third arg of make_fcontext() == address of context-function
++       store address as a PC to jump in */
++    str  c2, [c0, #0x100]
++
++    /* save address of finish as return-address for context-function
++       will be entered after context-function returns (LR register) */
++    adr  c1, finish
++    str  c1, [c0, #0x0f0]
++
++    ret  c30
++
++finish:
++    /* exit code is zero */
++    mov  x0, #0
++    /* exit application */
++    bl  _exit
++
++.size   make_fcontext,.-make_fcontext
++
++#else /* !__CHERI_PURE_CAPABILITY__ */
+ /*******************************************************
+  *                                                     *
+  *  -------------------------------------------------  *
+@@ -81,5 +121,8 @@ finish:
+     bl  _exit
+ 
+ .size   make_fcontext,.-make_fcontext
++
++#endif /* __CHERI_PURE_CAPABILITY__ */
++
+ # Mark that we don't need executable stack.
+ .section .note.GNU-stack,"",%progbits
+diff --git a/Zend/zend_alloc.c b/Zend/zend_alloc.c
+index adc94188f46..61ec78c2a22 100644
+--- a/Zend/zend_alloc.c
++++ b/Zend/zend_alloc.c
+@@ -150,8 +150,15 @@ static size_t _real_page_size = ZEND_MM_PAGE_SIZE;
+ #endif
+ 
+ #if ZEND_MM_HEAP_PROTECTION
+-/* Define ZEND_MM_MIN_USEABLE_BIN_SIZE to the size of two pointers */
+-# if UINTPTR_MAX == UINT64_MAX
++/* Define ZEND_MM_MIN_USEABLE_BIN_SIZE to the size of two pointers.
++ * NB: on CHERI purecap a pointer is a 16-byte capability while UINTPTR_MAX is
++ * still the 64-bit address maximum, so the UINTPTR_MAX==UINT64_MAX proxy for
++ * "8-byte pointers" would wrongly select 16.  The free-list stores a full
++ * capability as the next-slot pointer AND a second one as the shadow, so two
++ * pointers here means 2*sizeof(void*) == 32 bytes. */
++# if defined(__CHERI_PURE_CAPABILITY__)
++#  define ZEND_MM_MIN_USEABLE_BIN_SIZE 32   /* 2 * sizeof(void*) == 2 * 16-byte cap */
++# elif UINTPTR_MAX == UINT64_MAX
+ #  define ZEND_MM_MIN_USEABLE_BIN_SIZE 16
+ # elif UINTPTR_MAX == UINT32_MAX
+ #  define ZEND_MM_MIN_USEABLE_BIN_SIZE 8
+@@ -178,8 +185,13 @@ typedef zend_ulong zend_mm_bitset;    /* 4-byte or 8-byte integer */
+ 
+ #define ZEND_MM_ALIGNED_OFFSET(size, alignment) \
+ 	(((size_t)(size)) & ((alignment) - 1))
++#if defined(__CHERI_PURE_CAPABILITY__)
++#define ZEND_MM_ALIGNED_BASE(size, alignment) \
++	(__builtin_align_down((void *)(size), (alignment)))
++#else
+ #define ZEND_MM_ALIGNED_BASE(size, alignment) \
+ 	(((size_t)(size)) & ~((alignment) - 1))
++#endif
+ #define ZEND_MM_SIZE_TO_NUM(size, alignment) \
+ 	(((size_t)(size) + ((alignment) - 1)) / (alignment))
+ 
+@@ -215,7 +227,14 @@ typedef zend_mm_bitset zend_mm_page_map[ZEND_MM_PAGE_MAP_LEN];     /* 64B */
+ #define ZEND_MM_SRUN_EX(bin_num, count)  (ZEND_MM_IS_SRUN | ((bin_num) << ZEND_MM_SRUN_BIN_NUM_OFFSET) | ((count) << ZEND_MM_SRUN_FREE_COUNTER_OFFSET))
+ #define ZEND_MM_NRUN(bin_num, offset)    (ZEND_MM_IS_SRUN | ZEND_MM_IS_LRUN | ((bin_num) << ZEND_MM_SRUN_BIN_NUM_OFFSET) | ((offset) << ZEND_MM_NRUN_OFFSET_OFFSET))
+ 
++#if defined(__CHERI_PURE_CAPABILITY__)
++/* CHERI purecap uses a reduced 25-bin table (see ZEND_MM_BINS_INFO in
++ * zend_alloc_sizes.h): the sub-64 range collapses to 16-byte-granular bins so
++ * every small slot is capability-aligned and >= 32 bytes. */
++#define ZEND_MM_BINS 25
++#else
+ #define ZEND_MM_BINS 30
++#endif
+ 
+ #if UINTPTR_MAX == UINT64_MAX
+ #  define BSWAPPTR(u) ZEND_BYTES_SWAP64(u)
+@@ -1247,7 +1266,30 @@ static zend_always_inline int zend_mm_small_size_to_bit(int size)
+ 
+ static zend_always_inline int zend_mm_small_size_to_bin(size_t size)
+ {
+-#if 0
++#if defined(__CHERI_PURE_CAPABILITY__)
++	/* Matched to the reduced 25-bin CHERI table (see ZEND_MM_BINS_INFO):
++	 *   bins 0..6   = 32,48,64,80,96,112,128   (16-byte granular, 32-byte floor)
++	 *   bins 7..24  = pristine sizes >= 160     (already 16-aligned)
++	 * The pristine >64 formula produces the pristine bin index; for our table the
++	 * bins with size > 128 are shifted down by exactly 5 (pristine bin 12 -> 7 for
++	 * size 160, ... pristine bin 29 -> 24 for size 3072). Sizes 1..128 are handled
++	 * directly: <=32 -> bin 0, else ((size-1)>>4)-1 maps 33..48->1 ... 113..128->6. */
++	unsigned int t1, t2;
++
++	if (size <= 128) {
++		if (size <= 32) {
++			return 0;
++		}
++		return (int)(((size - 1) >> 4) - 1);
++	} else {
++		t1 = size - 1;
++		t2 = zend_mm_small_size_to_bit(t1) - 3;
++		t1 = t1 >> t2;
++		t2 = t2 - 3;
++		t2 = t2 << 2;
++		return (int)(t1 + t2) - 5;
++	}
++#elif 0
+ 	int n;
+                             /*0,  1,  2,  3,  4,  5,  6,  7,  8,  9  10, 11, 12*/
+ 	static const int f1[] = { 3,  3,  3,  3,  3,  3,  3,  4,  5,  6,  7,  8,  9};
+@@ -1293,7 +1335,11 @@ static zend_always_inline int zend_mm_small_size_to_bin(size_t size)
+ 
+ static zend_always_inline zend_mm_free_slot* zend_mm_encode_free_slot(const zend_mm_heap *heap, const zend_mm_free_slot *slot)
+ {
+-#ifdef WORDS_BIGENDIAN
++#if defined(__CHERI_PURE_CAPABILITY__)
++	ptraddr_t addr = __builtin_cheri_address_get(slot);
++	addr ^= (ptraddr_t)heap->shadow_key;
++	return (zend_mm_free_slot *)__builtin_cheri_address_set((void *)slot, addr);
++#elif defined(WORDS_BIGENDIAN)
+ 	return (zend_mm_free_slot*)(((uintptr_t)slot) ^ heap->shadow_key);
+ #else
+ 	return (zend_mm_free_slot*)(BSWAPPTR((uintptr_t)slot) ^ heap->shadow_key);
+@@ -1302,7 +1348,11 @@ static zend_always_inline zend_mm_free_slot* zend_mm_encode_free_slot(const zend
+ 
+ static zend_always_inline zend_mm_free_slot* zend_mm_decode_free_slot(zend_mm_heap *heap, zend_mm_free_slot *slot)
+ {
+-#ifdef WORDS_BIGENDIAN
++#if defined(__CHERI_PURE_CAPABILITY__)
++	ptraddr_t addr = __builtin_cheri_address_get(slot);
++	addr ^= (ptraddr_t)heap->shadow_key;
++	return (zend_mm_free_slot *)__builtin_cheri_address_set((void *)slot, addr);
++#elif defined(WORDS_BIGENDIAN)
+ 	return (zend_mm_free_slot*)((uintptr_t)slot ^ heap->shadow_key);
+ #else
+ 	return (zend_mm_free_slot*)(BSWAPPTR((uintptr_t)slot ^ heap->shadow_key));
+diff --git a/Zend/zend_alloc_sizes.h b/Zend/zend_alloc_sizes.h
+index 502b982a505..4cd21d72493 100644
+--- a/Zend/zend_alloc_sizes.h
++++ b/Zend/zend_alloc_sizes.h
+@@ -29,6 +29,50 @@
+ #define ZEND_MM_MAX_LARGE_SIZE      (ZEND_MM_CHUNK_SIZE - (ZEND_MM_PAGE_SIZE * ZEND_MM_FIRST_PAGE))
+ 
+ /* num, size, count, pages */
++#if defined(__CHERI_PURE_CAPABILITY__)
++/* On CHERI purecap the allocator threads free-list *capabilities* (16 bytes,
++ * requiring 16-byte alignment) through every small slot, and the heap-protection
++ * shadow stores a second capability at the END of each slot.  The pristine table
++ * violates two constraints for the smallest bins:
++ *   1. Every slot address (bin_base + size*i) must be 16-byte aligned, so every
++ *      bin size must be a multiple of 16 (pristine 8/24/40/56 are not).
++ *   2. A slot must hold TWO non-overlapping capabilities (next-ptr at offset 0,
++ *      shadow at offset size-16), so the minimum useable size is 32 bytes.
++ * The per-bin _emalloc_<size>/_efree_<size> fast paths also require bin sizes to
++ * be DISTINCT and monotonically ascending, so the sub-64 range (which pristine
++ * fills with eight 8-granular bins) cannot simply be rounded up.  We instead use
++ * 16-byte granularity from a 32-byte floor up to 128 (bins 0..6), then reuse the
++ * pristine >=160 bins verbatim (they are already 16-aligned) — 25 bins total.
++ * zend_mm_small_size_to_bin() has a matching CHERI branch; together they keep the
++ * mapping tight (each request lands in the smallest bin that fits).  Cost: a
++ * little internal fragmentation on sub-32-byte allocations. */
++#define ZEND_MM_BINS_INFO(_, x, y) \
++	_( 0,   32,  128, 1, x, y) \
++	_( 1,   48,   85, 1, x, y) \
++	_( 2,   64,   64, 1, x, y) \
++	_( 3,   80,   51, 1, x, y) \
++	_( 4,   96,   42, 1, x, y) \
++	_( 5,  112,   36, 1, x, y) \
++	_( 6,  128,   32, 1, x, y) \
++	_( 7,  160,   25, 1, x, y) \
++	_( 8,  192,   21, 1, x, y) \
++	_( 9,  224,   18, 1, x, y) \
++	_(10,  256,   16, 1, x, y) \
++	_(11,  320,   64, 5, x, y) \
++	_(12,  384,   32, 3, x, y) \
++	_(13,  448,    9, 1, x, y) \
++	_(14,  512,    8, 1, x, y) \
++	_(15,  640,   32, 5, x, y) \
++	_(16,  768,   16, 3, x, y) \
++	_(17,  896,    9, 2, x, y) \
++	_(18, 1024,    8, 2, x, y) \
++	_(19, 1280,   16, 5, x, y) \
++	_(20, 1536,    8, 3, x, y) \
++	_(21, 1792,   16, 7, x, y) \
++	_(22, 2048,    8, 4, x, y) \
++	_(23, 2560,    8, 5, x, y) \
++	_(24, 3072,    4, 3, x, y)
++#else
+ #define ZEND_MM_BINS_INFO(_, x, y) \
+ 	_( 0,    8,  512, 1, x, y) \
+ 	_( 1,   16,  256, 1, x, y) \
+@@ -60,5 +104,6 @@
+ 	_(27, 2048,    8, 4, x, y) \
+ 	_(28, 2560,    8, 5, x, y) \
+ 	_(29, 3072,    4, 3, x, y)
++#endif
+ 
+ #endif /* ZEND_ALLOC_SIZES_H */
+diff --git a/Zend/zend_ast.c b/Zend/zend_ast.c
+index f3f03940c62..57a64441ceb 100644
+--- a/Zend/zend_ast.c
++++ b/Zend/zend_ast.c
+@@ -1152,7 +1152,7 @@ ZEND_API zend_ast_ref * ZEND_FASTCALL zend_ast_copy(zend_ast *ast)
+ 	zend_ast_ref *ref;
+ 
+ 	ZEND_ASSERT(ast != NULL);
+-	tree_size = zend_ast_tree_size(ast) + sizeof(zend_ast_ref);
++	tree_size = zend_ast_tree_size(ast) + ZEND_AST_REF_SIZE;
+ 	ref = emalloc(tree_size);
+ 	zend_ast_tree_copy(ast, GC_AST(ref));
+ 	GC_SET_REFCOUNT(ref, 1);
+diff --git a/Zend/zend_enum.c b/Zend/zend_enum.c
+index ccafca48fe9..6550a58dcdc 100644
+--- a/Zend/zend_enum.c
++++ b/Zend/zend_enum.c
+@@ -534,10 +534,10 @@ ZEND_API zend_class_entry *zend_register_internal_enum(
+ static zend_ast_ref *create_enum_case_ast(
+ 		zend_string *class_name, zend_string *case_name, zval *value) {
+ 	// TODO: Use custom node type for enum cases?
+-	size_t size = sizeof(zend_ast_ref) + zend_ast_size(3)
++	size_t size = ZEND_AST_REF_SIZE + zend_ast_size(3)
+ 		+ (value ? 3 : 2) * sizeof(zend_ast_zval);
+ 	char *p = pemalloc(size, 1);
+-	zend_ast_ref *ref = (zend_ast_ref *) p; p += sizeof(zend_ast_ref);
++	zend_ast_ref *ref = (zend_ast_ref *) p; p += ZEND_AST_REF_SIZE;
+ 	GC_SET_REFCOUNT(ref, 1);
+ 	GC_TYPE_INFO(ref) = GC_CONSTANT_AST | GC_PERSISTENT | GC_IMMUTABLE;
+ 
+diff --git a/Zend/zend_globals.h b/Zend/zend_globals.h
+index 62a97d75363..d0ed4823ab7 100644
+--- a/Zend/zend_globals.h
++++ b/Zend/zend_globals.h
+@@ -277,6 +277,16 @@ struct _zend_executor_globals {
+ 
+ 	HashTable weakrefs;
+ 
++#if defined(__CHERI_PURE_CAPABILITY__)
++	/* CHERI purecap: a weakref key is a compressed object *address*, and a
++	 * capability cannot be fabricated from a raw address (DDC is unavailable in
++	 * purecap userspace). This companion map keeps the real, tagged, fully-
++	 * bounded object capability for every weakly-referenced object so that
++	 * zend_weakref_key_to_object() recovers it by lookup instead of by an
++	 * (invalid) integer->pointer cast. Keyed identically to EG(weakrefs). [AP01] */
++	HashTable weakref_objs;
++#endif
++
+ 	zend_long exception_string_param_max_len;
+ 
+ 	zend_get_gc_buffer get_gc_buffer;
+diff --git a/Zend/zend_hash.c b/Zend/zend_hash.c
+index a417290b82c..de6f14df974 100644
+--- a/Zend/zend_hash.c
++++ b/Zend/zend_hash.c
+@@ -242,15 +242,19 @@ static zend_always_inline void zend_hash_real_init_ex(HashTable *ht, bool packed
+ 	}
+ }
+ 
++/* All slots are HT_INVALID_IDX: only the -1/-2 sentinels preceding arData are
++ * ever read, and any extra alignment-padding slots being INVALID too is
++ * harmless.  arData sits HT_MIN_MASK_SLOTS uint32s in (8 bytes on 8-byte-pointer
++ * builds, 16 bytes on CHERI purecap). */
+ static const uint32_t uninitialized_bucket[-HT_MIN_MASK] =
+-	{HT_INVALID_IDX, HT_INVALID_IDX};
++	{ [0 ... (-HT_MIN_MASK) - 1] = HT_INVALID_IDX };
+ 
+ ZEND_API const HashTable zend_empty_array = {
+ 	.gc.refcount = 2,
+ 	.gc.u.type_info = IS_ARRAY | (GC_IMMUTABLE << GC_FLAGS_SHIFT),
+ 	.u.flags = HASH_FLAG_UNINITIALIZED,
+ 	.nTableMask = HT_MIN_MASK,
+-	{.arData = (Bucket*)&uninitialized_bucket[2]},
++	{.arData = (Bucket*)&uninitialized_bucket[HT_MIN_MASK_SLOTS]},
+ 	.nNumUsed = 0,
+ 	.nNumOfElements = 0,
+ 	.nTableSize = HT_MIN_SIZE,
+diff --git a/Zend/zend_map_ptr.h b/Zend/zend_map_ptr.h
+index 4dfa0e5043e..2a9ee740bde 100644
+--- a/Zend/zend_map_ptr.h
++++ b/Zend/zend_map_ptr.h
+@@ -34,8 +34,13 @@ typedef struct _zend_string zend_string;
+ 	type ZEND_MAP_PTR(name)
+ #define ZEND_MAP_PTR_OFFSET2PTR(offset) \
+ 	((void**)((char*)CG(map_ptr_base) + offset))
++#if defined(__CHERI_PURE_CAPABILITY__)
++#define ZEND_MAP_PTR_PTR2OFFSET(ptr) \
++	((void*)(uintptr_t)(((char*)(ptr)) - ((char*)CG(map_ptr_base))))
++#else
+ #define ZEND_MAP_PTR_PTR2OFFSET(ptr) \
+ 	((void*)(((char*)(ptr)) - ((char*)CG(map_ptr_base))))
++#endif
+ #define ZEND_MAP_PTR_INIT(ptr, val) do { \
+ 		ZEND_MAP_PTR(ptr) = (val); \
+ 	} while (0)
+diff --git a/Zend/zend_types.h b/Zend/zend_types.h
+index 8f012868dda..315fd5cc4f6 100644
+--- a/Zend/zend_types.h
++++ b/Zend/zend_types.h
+@@ -428,7 +428,23 @@ struct _zend_array {
+ 
+ #define HT_INVALID_IDX ((uint32_t) -1)
+ 
++#if defined(__CHERI_PURE_CAPABILITY__)
++/* On CHERI purecap a zval embeds a 16-byte capability and therefore requires
++ * 16-byte alignment.  The packed-array data (arPacked) and the mixed-array
++ * bucket data (arData) both start HT_HASH_SIZE(HT_MIN_MASK) bytes past the
++ * allocation base.  With the pristine HT_MIN_MASK == -2 that offset is
++ * 2*sizeof(uint32_t) == 8 bytes, so every arPacked zval lands on an 8-byte
++ * (sub-capability) alignment and the first capability store into it faults with
++ * SIGBUS/BUS_ADRALN.  Reserving 4 leading hash slots (16 bytes) makes the packed
++ * data 16-byte aligned.  Only the -1 and -2 sentinel slots are ever read; the
++ * extra -3/-4 slots are pure alignment padding. */
++#define HT_MIN_MASK ((uint32_t) -4)
++#else
+ #define HT_MIN_MASK ((uint32_t) -2)
++#endif
++/* Number of leading uint32 hash slots before arData/arPacked for a minimally-
++ * masked (packed) table. */
++#define HT_MIN_MASK_SLOTS (-(int32_t)(HT_MIN_MASK))
+ #define HT_MIN_SIZE 8
+ 
+ /* HT_MAX_SIZE is chosen to satisfy the following constraints:
+@@ -532,9 +548,20 @@ struct _zend_array {
+ # define HT_HASH_RESET(ht) \
+ 	memset(&HT_HASH(ht, (ht)->nTableMask), HT_INVALID_IDX, HT_HASH_SIZE((ht)->nTableMask))
+ #endif
++/* Reset the sentinel hash slots that precede a packed array's data.  A string
++ * key lookup on a packed array computes nIndex = hash | nTableMask and reads
++ * HT_HASH_EX(arData, nIndex); for a packed table nTableMask == HT_MIN_MASK, so
++ * the low bits of the hash select one of the HT_MIN_MASK_SLOTS reserved slots.
++ * Every reserved slot must therefore read HT_INVALID_IDX or the lookup will use
++ * an uninitialised slot as a bucket index and dereference an out-of-bounds
++ * bucket.  On a pristine 8-byte-pointer build HT_MIN_MASK == -2 (2 slots, -1/-2)
++ * but on CHERI purecap HT_MIN_MASK == -4 (4 slots) for 16-byte capability
++ * alignment, so slots -3 and -4 must be reset too. */
+ #define HT_HASH_RESET_PACKED(ht) do { \
+-		HT_HASH(ht, -2) = HT_INVALID_IDX; \
+-		HT_HASH(ht, -1) = HT_INVALID_IDX; \
++		uint32_t _slot; \
++		for (_slot = 1; _slot <= HT_MIN_MASK_SLOTS; _slot++) { \
++			HT_HASH(ht, -(int32_t)_slot) = HT_INVALID_IDX; \
++		} \
+ 	} while (0)
+ #define HT_HASH_TO_BUCKET(ht, idx) \
+ 	HT_HASH_TO_BUCKET_EX((ht)->arData, idx)
+@@ -1025,7 +1052,16 @@ static zend_always_inline uint32_t zval_gc_info(uint32_t gc_type_info) {
+ #define Z_AST(zval)					(zval).value.ast
+ #define Z_AST_P(zval_p)				Z_AST(*(zval_p))
+ 
+-#define GC_AST(p)					((zend_ast*)(((char*)p) + sizeof(zend_ast_ref)))
++/* The zend_ast that follows a zend_ast_ref must start at an offset with
++ * full pointer alignment: on CHERI purecap the trailing zend_ast holds
++ * capability-bearing zvals that require 16-byte alignment, but
++ * sizeof(zend_ast_ref) is only 8. Round the header size up to the
++ * pointer alignment so the payload is capability-aligned. On non-CHERI
++ * targets _Alignof(void*)==8 and sizeof(zend_ast_ref) is already 8, so
++ * this is a no-op. AP37. */
++#define ZEND_AST_REF_SIZE \
++	((sizeof(zend_ast_ref) + (_Alignof(void*) - 1)) & ~(size_t)(_Alignof(void*) - 1))
++#define GC_AST(p)					((zend_ast*)(((char*)p) + ZEND_AST_REF_SIZE))
+ 
+ #define Z_ASTVAL(zval)				GC_AST(Z_AST(zval))
+ #define Z_ASTVAL_P(zval_p)			Z_ASTVAL(*(zval_p))
+diff --git a/Zend/zend_vm_def.h b/Zend/zend_vm_def.h
+index 01bdcf0ad6a..5977ef555c8 100644
+--- a/Zend/zend_vm_def.h
++++ b/Zend/zend_vm_def.h
+@@ -9662,7 +9662,7 @@ ZEND_VM_C_LABEL(try_again):
+ 		zval *func = zend_hash_find_known_hash(EG(function_table), Z_STR_P(func_name));
+ 		/* ZEND_JMP_FL_MISS = 1, ZEND_JMP_FL_HIT = 2 */
+ 		result = (func == NULL) + 1;
+-		CACHE_PTR(opline->extended_value, (void *)result);
++		CACHE_PTR(opline->extended_value, (void *)(uintptr_t)result);
+ 		ZEND_VM_C_GOTO(try_again);
+ 	}
+ }
+diff --git a/Zend/zend_vm_execute.h b/Zend/zend_vm_execute.h
+index 25e537dc1c0..0bee7b4a1bb 100644
+--- a/Zend/zend_vm_execute.h
++++ b/Zend/zend_vm_execute.h
+@@ -6008,7 +6008,7 @@ try_again:
+ 		zval *func = zend_hash_find_known_hash(EG(function_table), Z_STR_P(func_name));
+ 		/* ZEND_JMP_FL_MISS = 1, ZEND_JMP_FL_HIT = 2 */
+ 		result = (func == NULL) + 1;
+-		CACHE_PTR(opline->extended_value, (void *)result);
++		CACHE_PTR(opline->extended_value, (void *)(uintptr_t)result);
+ 		goto try_again;
+ 	}
+ }
+diff --git a/Zend/zend_weakrefs.c b/Zend/zend_weakrefs.c
+index b613b3f4ac1..865c8eb1198 100644
+--- a/Zend/zend_weakrefs.c
++++ b/Zend/zend_weakrefs.c
+@@ -64,6 +64,31 @@ static zend_object_handlers zend_weakmap_handlers;
+ #define zend_weakmap_from(o) ((zend_weakmap*)(((char*) o) - XtOffsetOf(zend_weakmap, std)))
+ #define zend_weakmap_fetch(z) zend_weakmap_from(Z_OBJ_P(z))
+ 
++#if defined(__CHERI_PURE_CAPABILITY__)
++/* Record the live object capability for a weakref key (idempotent). Called from
++ * zend_weakref_register, which always holds a valid `object`. */
++static zend_always_inline void zend_weakref_objs_add(zend_object *object, zend_ulong obj_key) {
++	zval tmp;
++	ZVAL_PTR(&tmp, object);
++	zend_hash_index_update(&EG(weakref_objs), obj_key, &tmp);
++}
++static zend_always_inline void zend_weakref_objs_del(zend_ulong obj_key) {
++	zend_hash_index_del(&EG(weakref_objs), obj_key);
++}
++
++ZEND_API zend_object *zend_weakref_key_to_object(zend_ulong key) {
++	/* Recover the real capability recorded at registration time. Every key that
++	 * is reverse-converted belongs to a live, weakly-referenced object, so the
++	 * companion map is guaranteed to hold it. */
++	zend_object *obj = zend_hash_index_find_ptr(&EG(weakref_objs), key);
++	ZEND_ASSERT(obj && "weakref key must have a recorded object capability");
++	return obj;
++}
++#else
++# define zend_weakref_objs_add(object, obj_key) ((void) 0)
++# define zend_weakref_objs_del(obj_key) ((void) 0)
++#endif
++
+ static inline void zend_weakref_unref_single(
+ 		void *ptr, uintptr_t tag, zend_object *object)
+ {
+@@ -98,6 +123,9 @@ static void zend_weakref_register(zend_object *object, void *payload) {
+ 	GC_ADD_FLAGS(object, IS_OBJ_WEAKLY_REFERENCED);
+ 
+ 	zend_ulong obj_key = zend_object_to_weakref_key(object);
++	/* Keep the real object capability so it can be recovered later without
++	 * fabricating a pointer from the integer key (see zend_weakref_key_to_object). */
++	zend_weakref_objs_add(object, obj_key);
+ 	zval *zv = zend_hash_index_lookup(&EG(weakrefs), obj_key);
+ 	if (Z_TYPE_P(zv) == IS_NULL) {
+ 		ZVAL_PTR(zv, payload);
+@@ -130,6 +158,7 @@ static void zend_weakref_unregister(zend_object *object, void *payload, bool wea
+ 	if (tag != ZEND_WEAKREF_TAG_HT) {
+ 		ZEND_ASSERT(tagged_ptr == payload);
+ 		zend_hash_index_del(&EG(weakrefs), obj_key);
++		zend_weakref_objs_del(obj_key);
+ 		GC_DEL_FLAGS(object, IS_OBJ_WEAKLY_REFERENCED);
+ 
+ 		/* Do this last, as it may destroy the object. */
+@@ -154,6 +183,7 @@ static void zend_weakref_unregister(zend_object *object, void *payload, bool wea
+ 		zend_hash_destroy(ht);
+ 		FREE_HASHTABLE(ht);
+ 		zend_hash_index_del(&EG(weakrefs), obj_key);
++		zend_weakref_objs_del(obj_key);
+ 	}
+ 
+ 	/* Do this last, as it may destroy the object. */
+@@ -185,6 +215,9 @@ ZEND_API zend_result zend_weakrefs_hash_del(HashTable *ht, zend_object *key) {
+ 
+ void zend_weakrefs_init(void) {
+ 	zend_hash_init(&EG(weakrefs), 8, NULL, NULL, 0);
++#if defined(__CHERI_PURE_CAPABILITY__)
++	zend_hash_init(&EG(weakref_objs), 8, NULL, NULL, 0);
++#endif
+ }
+ 
+ /* This is called when the object is garbage collected
+@@ -200,11 +233,15 @@ void zend_weakrefs_notify(zend_object *object) {
+ 	if (tagged_ptr) {
+ 		zend_weakref_unref(object, tagged_ptr);
+ 		zend_hash_index_del(&EG(weakrefs), obj_key);
++		zend_weakref_objs_del(obj_key);
+ 	}
+ }
+ 
+ void zend_weakrefs_shutdown(void) {
+ 	zend_hash_destroy(&EG(weakrefs));
++#if defined(__CHERI_PURE_CAPABILITY__)
++	zend_hash_destroy(&EG(weakref_objs));
++#endif
+ }
+ 
+ static zend_object* zend_weakref_new(zend_class_entry *ce) {
+diff --git a/Zend/zend_weakrefs.h b/Zend/zend_weakrefs.h
+index 5b1c8ea1c32..097ac67f6cd 100644
+--- a/Zend/zend_weakrefs.h
++++ b/Zend/zend_weakrefs.h
+@@ -57,10 +57,19 @@ static zend_always_inline zend_ulong zend_object_to_weakref_key(const zend_objec
+ 	return ((uintptr_t) object) >> ZEND_MM_ALIGNMENT_LOG2;
+ }
+ 
++#if defined(__CHERI_PURE_CAPABILITY__)
++/* On CHERI purecap the weakref key is a compressed object *address*. A tagged
++ * capability cannot be fabricated from a raw address (unlike non-CHERI, where
++ * the address *is* the pointer), so recover the real, fully-bounded object
++ * capability from the EG(weakref_objs) companion map that zend_weakref_register
++ * populated. Defined out-of-line in zend_weakrefs.c. [AP01] */
++ZEND_API zend_object *zend_weakref_key_to_object(zend_ulong key);
++#else
+ static zend_always_inline zend_object *zend_weakref_key_to_object(zend_ulong key)
+ {
+ 	return (zend_object *) (((uintptr_t) key) << ZEND_MM_ALIGNMENT_LOG2);
+ }
++#endif
+ 
+ HashTable *zend_weakmap_get_gc(zend_object *object, zval **table, int *n);
+ HashTable *zend_weakmap_get_key_entry_gc(zend_object *object, zval **table, int *n);
+diff --git a/ext/bcmath/bcmath.c b/ext/bcmath/bcmath.c
+index 3628b95a78e..04131867683 100644
+--- a/ext/bcmath/bcmath.c
++++ b/ext/bcmath/bcmath.c
+@@ -32,8 +32,12 @@
+ 
+ /* Always pair SETUP with TEARDOWN, and do so in the outer scope!
+  * Should not be used when data can escape the function. */
++/* The arena backs bc_struct allocations whose n_value pointer field requires
++ * ZEND_MM_ALIGNMENT (16 under CHERI purecap). A plain char[] is only 1-byte
++ * aligned, so storing the capability n_value into an arena-carved bc_struct
++ * faults with BUS_ADRALN. Align the arena to ZEND_MM_ALIGNMENT. [AP36] */
+ #define BC_ARENA_SETUP \
+-	char bc_arena[BC_ARENA_SIZE]; \
++	ZEND_SET_ALIGNED(ZEND_MM_ALIGNMENT, char bc_arena[BC_ARENA_SIZE]); \
+ 	BCG(arena) = bc_arena;
+ 
+ #define BC_ARENA_TEARDOWN \
+diff --git a/ext/pcntl/pcntl.c b/ext/pcntl/pcntl.c
+index 25a4de9386d..2eae709a902 100644
+--- a/ext/pcntl/pcntl.c
++++ b/ext/pcntl/pcntl.c
+@@ -234,7 +234,7 @@ PHP_RSHUTDOWN_FUNCTION(pcntl)
+ 	/* Reset all signals to their default disposition */
+ 	ZEND_HASH_FOREACH_NUM_KEY_VAL(&PCNTL_G(php_signal_table), signo, handle) {
+ 		if (Z_TYPE_P(handle) != IS_LONG || Z_LVAL_P(handle) != (zend_long)SIG_DFL) {
+-			php_signal(signo, (Sigfunc *)(zend_long)SIG_DFL, 0);
++			php_signal(signo, (Sigfunc *)SIG_DFL, 0);
+ 		}
+ 	} ZEND_HASH_FOREACH_END();
+ 
+@@ -782,13 +782,20 @@ PHP_FUNCTION(pcntl_signal)
+ 			zend_argument_value_error(2, "must be either SIG_DFL or SIG_IGN when an integer value is given");
+ 			RETURN_THROWS();
+ 		}
+-		if (php_signal(signo, (Sigfunc *) Z_LVAL_P(handle), (int) restart_syscalls) == (void *)SIG_ERR) {
++		{
++#if defined(__CHERI_PURE_CAPABILITY__)
++		Sigfunc *_sigfunc = (Z_LVAL_P(handle) == (zend_long)SIG_IGN) ? (Sigfunc *)SIG_IGN : (Sigfunc *)SIG_DFL;
++#else
++		Sigfunc *_sigfunc = (Sigfunc *) Z_LVAL_P(handle);
++#endif
++		if (php_signal(signo, _sigfunc, (int) restart_syscalls) == (void *)SIG_ERR) {
+ 			PCNTL_G(last_error) = errno;
+ 			php_error_docref(NULL, E_WARNING, "Error assigning signal");
+ 			RETURN_FALSE;
+ 		}
+ 		zend_hash_index_update(&PCNTL_G(php_signal_table), signo, handle);
+ 		RETURN_TRUE;
++		}
+ 	}
+ 
+ 	if (!zend_is_callable_ex(handle, NULL, 0, NULL, NULL, NULL)) {
+diff --git a/ext/sockets/sockets.c b/ext/sockets/sockets.c
+index 676d35bd429..f8a54617ee2 100644
+--- a/ext/sockets/sockets.c
++++ b/ext/sockets/sockets.c
+@@ -63,6 +63,7 @@
+ #  include <linux/filter.h>
+ # else
+ #  undef SO_BPF_EXTENSIONS
++#  undef SO_ATTACH_REUSEPORT_CBPF
+ # endif
+ #endif
+ 
+diff --git a/ext/spl/php_spl.c b/ext/spl/php_spl.c
+index 78315e9880b..999e6049a37 100644
+--- a/ext/spl/php_spl.c
++++ b/ext/spl/php_spl.c
+@@ -669,7 +669,7 @@ PHP_FUNCTION(spl_object_id)
+ 
+ PHPAPI zend_string *php_spl_object_hash(zend_object *obj) /* {{{*/
+ {
+-	return strpprintf(32, "%016zx0000000000000000", (intptr_t)obj->handle);
++	return strpprintf(32, "%016zx0000000000000000", (size_t)obj->handle);
+ }
+ /* }}} */
+ 
+diff --git a/main/streams/cast.c b/main/streams/cast.c
+index 6e5c63fb3b2..b363cee3011 100644
+--- a/main/streams/cast.c
++++ b/main/streams/cast.c
+@@ -109,7 +109,7 @@ static ssize_t stream_cookie_writer(void *cookie, const char *buffer, size_t siz
+ 	return php_stream_write(((php_stream *)cookie), (char *)buffer, size);
+ }
+ 
+-# ifdef COOKIE_SEEKER_USES_OFF64_T
++# if defined(COOKIE_SEEKER_USES_OFF64_T) && !defined(__CHERI_PURE_CAPABILITY__)
+ static int stream_cookie_seeker(void *cookie, off64_t *position, int whence)
+ # else
+ static int stream_cookie_seeker(void *cookie, off_t *position, int whence)
+diff --git a/sapi/cli/ps_title.c b/sapi/cli/ps_title.c
+index 642e2247cfb..8628a272666 100644
+--- a/sapi/cli/ps_title.c
++++ b/sapi/cli/ps_title.c
+@@ -102,6 +102,23 @@ extern char** environ;
+ #define PS_USE_NONE
+ #endif
+ 
++#if defined(PS_USE_CLOBBER_ARGV) && defined(__CHERI_PURE_CAPABILITY__)
++/*
++ * CHERI purecap (AP65): PS_USE_CLOBBER_ARGV treats argv[] and environ[] as one
++ * flat contiguous region and writes the title spanning that whole block through
++ * argv[0]'s capability (ps_buffer = argv[0]; ps_buffer_size = end_of_area -
++ * argv[0]). On CHERI/musl, argv[0] is a capability bounded to just its own
++ * string, so that write immediately exceeds argv[0]'s bounds and traps
++ * CHERIBNDERR (0xc). Capability bounds are monotonic — argv[0] cannot be widened
++ * to span the block — so the clobber technique is fundamentally unrepresentable.
++ * Select the upstream-supported PS_USE_NONE mode: the process title is cosmetic
++ * (it only affects what ps/top display), so disabling it has zero functional
++ * impact. This is the CHERI-correct choice, not a workaround.
++ */
++#undef PS_USE_CLOBBER_ARGV
++#define PS_USE_NONE
++#endif
++
+ /* Different systems want the buffer padded differently */
+ #if defined(_AIX) || defined(__linux__) || defined(__APPLE__)
+ #define PS_PADDING '\0'

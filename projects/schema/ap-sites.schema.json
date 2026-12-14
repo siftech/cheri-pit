@@ -1,0 +1,45 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/siftech/cheri-pit/projects/schema/ap-sites.schema.json",
+  "title": "cheri-pit anti-pattern site inventory",
+  "description": "Per-anti-pattern inventory of the DISTINCT source sites a fixer touched in one cycle, written by cheri-build-fixer / cheri-test-fixer on every return. The supervisor READS this file and DERIVES the per-AP distinct-site count to route the >=5-site `systemic-recurrence` escalation — it never parses the fixer's prose, and never the port-notes 'Active Anti-Patterns' table (human prose, no site-count column, and refreshed by the scribe only AFTER a successful verification, so it is stale by construction at exactly this decision point). Deliberately stores NO count: every element of `sites` is unique, so the count is an exact function of the enumeration and cannot drift from what the fixer actually reported. Written to `_work/<name>/ap-sites.json`.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["target", "phase", "cycle", "sites"],
+  "properties": {
+    "target": { "type": "string" },
+    "phase": {
+      "enum": ["build", "test"],
+      "description": "Which fix loop produced this inventory — build (cheri-build-fixer) or test (cheri-test-fixer)."
+    },
+    "cycle": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "The dispatch this inventory describes: the port-notes header `build_fixer_dispatches` (phase build) or `test_fixer_dispatches` (phase test) for THIS dispatch. The supervisor treats a mismatch as stale and NOT a systemic signal, so a leftover inventory from an earlier cycle can never fire an escalation."
+    },
+    "sites": {
+      "type": "array",
+      "uniqueItems": true,
+      "description": "One entry per DISTINCT source site touched (or diagnosed as needing the same fix) this cycle. Elements are unique by construction, so the per-AP distinct-site count is exactly the number of matching elements. Enumeration may be bounded (~50 per AP is ample against a threshold of 5): a derived count is then a LOWER BOUND on recurrence, which is sound for a >= 5 test.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["ap", "file", "line"],
+        "properties": {
+          "ap": { "type": "string", "pattern": "^AP[0-9]{2,}$" },
+          "file": { "type": "string", "description": "Repo-relative source file path." },
+          "line": { "type": "integer", "minimum": 1 }
+        }
+      }
+    },
+    "unresolved": {
+      "type": "array",
+      "items": { "type": "string", "pattern": "^AP[0-9]{2,}$" },
+      "description": "AP ids whose sites this cycle did NOT fully fix. Used to name `escalation.systemic_ap` when more than one AP crosses the threshold; never a substitute for the derived count."
+    },
+    "notes": {
+      "type": "string",
+      "description": "One paragraph: why this anti-pattern recurs and what an architectural fix would look like. The supervisor copies it into the port-notes `escalation.reason` when it escalates."
+    }
+  }
+}

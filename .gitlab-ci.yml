@@ -1,0 +1,382 @@
+#
+# Copyright (c) 2026 Smart Information Flow Technologies, LLC
+# SPDX-License-Identifier: MIT
+#
+# This material is based upon work supported by DARPA and NIWC PAC under Contract
+# No. N66001-25-C-4001.
+#
+# Disclaimer: Any opinions, findings and conclusions or recommendations expressed in
+# this material are those of the author(s) and do not necessarily reflect the views of
+# DARPA and NIWC PAC.
+#
+# DISTRIBUTION STATEMENT A. Approved for public release. Distribution is unlimited.
+#
+
+# GitLab CI for cheri-pit. This is the GitLab CI surface for the project; the GitHub
+# workflows under .github/workflows/ are NOT run here and are left untouched.
+#
+# DELIBERATELY OMITTED (see the task scope):
+#   * port-smoketest — needs agent API credentials CI does not hold; out of scope.
+#   * commit/push write-back of the wip->ported flip — the write-back model is undecided;
+#     the flip must reach the repo as an artifact a human commits, never a CI push.
+#   * GitLab Pages deploy of the guide.
+#
+# THE FULL FLOW (three stages: lint -> validate-port -> flip):
+#   * MR pipeline: lint, then validate-port runs AUTOMATICALLY and BLOCKS the MR on a real
+#     port failure (exit 5 / infra-only only warns). No flip on MRs.
+#   * Default-branch (post-merge) push: lint, then validate-port runs AUTOMATICALLY (non-
+#     blocking), then flip-ports records each port that built+tested as `ported` and pushes
+#     that single wip->ported commit back to main (scripts/ci/flip_ports.sh ->
+#     record_validation.py). A STATUS-ONLY flip does NOT re-trigger validate-port
+#     (scripts/ci/recipe_changed.py), so the flip commit's own pipeline just re-checks lint.
+#   * Hand-started (web) pipeline on main: same, scoped to VALIDATE_PROJECTS — used to
+#     backfill ports that were validated before this flip job existed.
+#   validated.txt (one "<project> <image-id>" line per build+test pass) is validate-port's
+#   artifact and the ONLY input flip-ports trusts.
+
+stages:
+  - lint
+  - validate-port
+  - flip
+
+# Run one pipeline per change, never a duplicated branch+MR pair: MR pipelines always run;
+# a branch push whose branch has an open MR does NOT also spawn a branch pipeline; any other
+# branch push runs a branch pipeline (this covers the default branch). Tags spawn nothing.
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    # A pipeline started by hand (web/API) ALWAYS runs — even on a branch with an open MR,
+    # where the next rule would otherwise suppress the branch pipeline. Without this, a
+    # hand-started run to re-validate ports (or to follow exit 5's advice) is "filtered out
+    # by workflow rules" on any branch with an open MR (GAP 1).
+    - if: $CI_PIPELINE_SOURCE == "web"
+    - if: $CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS
+      when: never
+    - if: $CI_COMMIT_BRANCH
+
+# Lint jobs run on every MR pipeline and every branch pipeline (default branch included).
+.lint_rules: &lint_rules
+  - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+  - if: $CI_COMMIT_BRANCH
+
+# Retry lint jobs on RUNNER faults only — a flaky runner or a transient daemon outage (GAP 3:
+# "Cannot connect to the Docker daemon", which passed on retry) — NEVER on a real lint failure
+# (script_failure is not listed). Deliberately NOT applied to validate-port: a Morello runner
+# fault is worth a human look, and auto-retrying a multi-hour hardware job is expensive.
+.lint_retry: &lint_retry
+  max: 2
+  when:
+    - runner_system_failure
+    - stuck_or_timeout_failure
+
+# ---------------------------------------------------------------------------
+# Stage 1: lint — the hardware-free integrity checks. One GitLab job per check
+# in .github/workflows/lint.yml (ee2aed1); no subset. Runs on shared/`docker`
+# runners, no Morello hardware.
+# ---------------------------------------------------------------------------
+
+.lint-base:
+  stage: lint
+  interruptible: true
+  tags:
+    - docker
+  # Pinned deliberately to the current 3.12-slim multi-arch manifest-list digest (task 2d):
+  # upgrade by re-resolving the tag's digest and fixing whatever the new image reports.
+  image: python:3.12-slim@sha256:2f17fc044b579bab302c2e8054d3a686e2cb9a83de48e70534b94cd8ebbe06a9
+  rules: *lint_rules
+  retry: *lint_retry
+  before_script:
+    # Pinned deliberately to the current PyPI releases (task 2d), both supporting Python 3.12:
+    # upgrade by bumping these versions. Transitive deps (referencing, rpds-py, attrs) still
+    # resolve at install time.
+    - pip install --quiet pyyaml==6.0.3 jsonschema==4.26.0
+
+validate-schemas:
+  extends: .lint-base
+  script:
+    - python3 scripts/ci/validate_projects.py
+
+check-ap-table:
+  extends: .lint-base
+  script:
+    - python3 scripts/ci/check_ap_table.py
+
+check-rules-parity:
+  stage: lint
+  interruptible: true
+  tags:
+    - docker
+  image: python:3.12-slim@sha256:2f17fc044b579bab302c2e8054d3a686e2cb9a83de48e70534b94cd8ebbe06a9   # pinned (task 2d) — upgrade by re-resolving the 3.12-slim digest
+  rules: *lint_rules
+  retry: *lint_retry
+  script:
+    - bash scripts/ci/check_rules_parity.sh
+    - bash scripts/ci/check_rules_symlinks.sh
+
+validate-json:
+  stage: lint
+  interruptible: true
+  tags:
+    - docker
+  image: python:3.12-slim@sha256:2f17fc044b579bab302c2e8054d3a686e2cb9a83de48e70534b94cd8ebbe06a9   # pinned (task 2d) — upgrade by re-resolving the 3.12-slim digest
+  rules: *lint_rules
+  retry: *lint_retry
+  script:
+    - |
+      for j in \
+        .plugin/marketplace.json \
+        .agent/settings.json \
+        plugins/cheri-pit/.plugin/plugin.json \
+        projects/schema/project.schema.json; do
+        python3 -c "import json,sys; json.load(open('$j')); print('OK: $j')"
+      done
+    - python3 scripts/ci/check_versions.py
+
+# Self-test of scripts/ci/validate_port.sh against a fake docker (no real docker, no network):
+# the host-isolation, cancel-watchdog, timeout, refusal, integrity and per-port-limit cases.
+# Runs here because it needs only bash + flock + awk + timeout + python3/pyyaml, all present in
+# the Debian-based .lint-base image; the harness FAILS, naming the tool, if any is missing, so an
+# image gap is caught rather than hidden.
+validate-port-selftest:
+  extends: .lint-base
+  script:
+    - bash scripts/ci/tests/run.sh
+
+# Run the Python unit tests (tests/). They were covered by NO lint job, so test_flip_ports failed
+# on main for days unnoticed (stale fixture, fixed in 43aa426). The tests EXECUTE only git, bash
+# and python3 (every make/strace/flock/docker mention in tests/ is a string assertion, never a
+# subprocess) — bash/python3/coreutils are in bookworm-slim and pyyaml/jsonschema come from
+# .lint-base, so git is the one missing command. It is installed UNPINNED: the tests use only its
+# stable porcelain (init/add/commit/clone/rev-parse/diff/cat-file/show), and pinning a leaf CLI to
+# an exact Debian point-release would break this job on every security refresh of the bookworm
+# mirror — the IMAGE stays digest-pinned via .lint-base, which is the reproducibility anchor. The
+# preflight makes a missing git (or module) FAIL the job loudly, never skip tests silently.
+unit-tests:
+  extends: .lint-base
+  before_script:
+    - !reference [.lint-base, before_script]
+    - apt-get update && apt-get install -y --no-install-recommends git jq
+    - 'for t in git jq; do command -v "$t" >/dev/null || { echo "ERROR: $t unavailable — cannot run the unit tests"; exit 1; }; done'
+    - 'python3 -c "import yaml, jsonschema" || { echo "ERROR: pyyaml/jsonschema unavailable"; exit 1; }'
+  script:
+    - python3 -m unittest discover -s tests -v
+
+shellcheck:
+  stage: lint
+  interruptible: true
+  tags:
+    - docker
+  # Pinned deliberately to the digest that ran on d26badb (tag kept for readability): upgrade
+  # by changing this digest and fixing whatever the new shellcheck reports.
+  image: koalaman/shellcheck-alpine:stable@sha256:c82fe42504fbc9fc68f15d36638e5ee2324ebb8b94e96a3c4e395bf361c49183
+  rules: *lint_rules
+  retry: *lint_retry
+  script:
+    - find infra plugins scripts -name '*.sh' -print0 | xargs -0 shellcheck -S warning
+
+markdownlint:
+  stage: lint
+  interruptible: true
+  tags:
+    - docker
+  # Pinned deliberately to the node:20-slim digest that ran on 2026-09-24 (task 2d): upgrade
+  # by re-resolving the tag's digest and fixing whatever the new image reports.
+  image: node:20-slim@sha256:2cf067cfed83d5ea958367df9f966191a942351a2df77d6f0193e162b5febfc0
+  rules: *lint_rules
+  retry: *lint_retry
+  before_script:
+    # Pinned deliberately to the version that ran on d26badb (bundles markdownlint v0.40.0):
+    # upgrade by bumping this version and fixing whatever the new linter reports. (cli2's
+    # transitive deps still resolve at install time.)
+    - npm install -g markdownlint-cli2@0.22.1
+  script:
+    - markdownlint-cli2
+
+mdbook-build:
+  stage: lint
+  interruptible: true
+  tags:
+    - docker
+  # Pinned deliberately to the current rust:slim multi-arch manifest-list digest (task 2d):
+  # upgrade by re-resolving the tag's digest. (mdbook itself is already pinned 0.4.52 --locked.)
+  image: rust:slim@sha256:f47a8de237dcbb0b0ce1099901e60a89728e3d51f24e664b40e947171538ade7
+  rules: *lint_rules
+  retry: *lint_retry
+  before_script:
+    - cargo install mdbook --version 0.4.52 --locked
+  script:
+    - mdbook build guide
+
+# ---------------------------------------------------------------------------
+# Stage 2: validate-port — the reproducibility gate on Morello hardware.
+#
+# ON MRs: AUTOMATIC + BLOCKING. When an MR touches a port recipe or infra, this job runs
+# without a click and a real port failure (build/test failed, or changed_projects.sh exit
+# 1/2/3/4) blocks the MR; only exit 5 (infra/ changed) warns instead of blocking (the exit-5
+# warning is a job-level `allow_failure: exit_codes: [5]`, because inside `rules:` GitLab accepts
+# only a boolean allow_failure). cheri-pit's own agent authors the ports, and CI checks its work
+# before merge. ON a default-branch (post-merge) push it runs AUTOMATICALLY but NON-blocking,
+# and the `flip` stage then records each passing port as `ported`. ON a hand-started (web)
+# pipeline it validates the given VALIDATE_PROJECTS, also non-blocking, feeding the flip too.
+# It is NOT access-restricted — anyone who can run pipelines may start the manual-trigger
+# variant. The lint-stage "ported => validated" check (validate_projects.py ->
+# validate_port.py) enforces that a port is `ported` only with a matching validation record,
+# and the flip job writes exactly that record — so the two always agree.
+#
+# Scoped to the ports the diff changed (never a hardcoded target); an
+# infra/ change makes changed_projects.sh exit 5 (fail loudly) rather than validate a
+# projects/ subset against a possibly-moved base image. Emits validated.txt: one
+# "<project> <image-digest>" line ONLY for a port that built AND ran tests that passed. A
+# port that built but ran no tests (cross_compile, or ships no test.sh) is recorded
+# `built-untested` and kept OUT of validated.txt. That artifact is the only input a later
+# flip may trust.
+#
+# LOGS (artifacts): the full docker output of every step is redirected to a file under logs/
+# — logs/base-image.log, and per port logs/<port>-build.log and logs/<port>-test.log — never
+# into the job log (GitLab truncates a job log at 4 MB, which a chatty test suite can blow past,
+# hiding every later port). The job log keeps only short `::: <port> {build,test}: ...` summary
+# lines; on any step failure the last 60 lines of that step's log are echoed between markers, so
+# the cause is visible without downloading logs/. logs/ is in artifacts (when: always).
+#
+# PER-PORT TIMEOUTS: a port's build/test time limit is a property OF THE PORT, declared in its
+# projects/<name>/project.yaml as `build_timeout:` / `test_timeout:` (a timeout(1) duration like
+# 45m or 2h). validate_port.sh resolves, per port:
+#   (a) a per-run variable VALIDATE_{BUILD,TEST}_TIMEOUT_<key> (for one-off experiments only),
+#   (b) the port's project.yaml build_timeout / test_timeout,
+#   (c) VALIDATE_{BUILD,TEST}_TIMEOUT, then the 2h / 1h defaults,
+# where <key> is the port name with every char outside [A-Za-z0-9_] replaced by _
+# (openssh-portable -> openssh_portable). It prints the chosen limit and its source. A heavy port
+# gets its longer limit by setting the field in its own project.yaml (e.g. openssl test_timeout:
+# 3h) — NOT via project CI/CD variables, which are invisible in the repo and go unreviewed.
+# ---------------------------------------------------------------------------
+
+validate-port:
+  stage: validate-port
+  tags:
+    - morello
+  # A newer pipeline for the same MR cancels a stale run. Host isolation is enforced by the job
+  # script (scripts/ci/validate_port.sh), not assumed: an exclusive flock on a fixed host path
+  # serialises validations even against an orphaned, PID-1-reparented job script, and an
+  # EXIT/TERM/INT/HUP trap removes this job's named/labelled containers and its images on
+  # cancel, timeout or failure (so a cancel mid-run no longer leaks a container or image).
+  interruptible: true
+  # resource_group serialises this job across pipelines too, but it is NOT sufficient alone: on a
+  # timeout/cancel GitLab marks the job done and frees both the runner and the resource group,
+  # while the job's reparented bash script keeps running (defect D1). The flock, held on a live
+  # fd for the life of the process, is what actually makes the next job wait or refuse.
+  resource_group: morello-host
+  # On an MR (recipe/infra change) this job is AUTOMATIC and BLOCKING (except exit 5 — see the
+  # rules below). On a default-branch (post-merge) push it is AUTOMATIC but non-blocking, and the
+  # `flip` stage records each pass as `ported`. On a hand-started (web) pipeline it stays MANUAL
+  # and non-blocking. It is NOT access-restricted — anyone who can run pipelines may start those.
+  # `environment: morello-validation` below is kept only as a RECORD of where validation ran;
+  # the environment is intentionally UNPROTECTED and is not an access gate.
+  environment:
+    name: morello-validation
+  # Full history so the diff base (CI_MERGE_REQUEST_DIFF_BASE_SHA / CI_COMMIT_BEFORE_SHA)
+  # is reachable for change detection.
+  variables:
+    GIT_DEPTH: "0"
+  # Job ceiling for a fresh purecap build + test of several ports on one Morello runner (slow).
+  # The effective timeout is the smaller of this and the project/runner setting; it was OBSERVED
+  # as 86400s (24h) on the Morello runner on 2026-10-12 (the deadline guard logged CI_JOB_TIMEOUT=86400s).
+  # The per-command, per-port timeouts in the script (VALIDATE_{BUILD,TEST}_TIMEOUT[_<key>],
+  # defaults 2h / 1h) cap any single hung build/test well under this ceiling; this is only the
+  # backstop for the whole set.
+  timeout: 24h
+  # allow_failure lives HERE at the job level, not in a rule: inside `rules:` GitLab accepts
+  # only a boolean for allow_failure, so the exit_codes form must be a job-level key. It makes
+  # exit 5 (infra/ changed) a WARNING and every other non-zero exit a real, blocking failure.
+  # The default-branch and web rules below set `allow_failure: true`, which overrides this for
+  # those sources so they never block on any exit code.
+  allow_failure:
+    exit_codes:
+      - 5
+  rules:
+    # AUTOMATIC + BLOCKING on an MR that touches port recipes or infra: it runs without a
+    # click (when: on_success, i.e. after lint passes) and a REAL failure blocks the MR —
+    # build/test failed or changed_projects.sh exited 1/2/3/4. This rule sets NO allow_failure,
+    # so the job-level `allow_failure: exit_codes: [5]` above applies: exit 5 (infra/ changed;
+    # re-run with an explicit VALIDATE_PROJECTS) only warns; every other non-zero exit blocks.
+    # (Blocking the MR also requires the project's "Pipelines must succeed" setting.)
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes:
+        - projects/**/*
+        - infra/**/*
+      when: on_success
+    # AUTOMATIC on a default-branch (post-merge) push that touches port recipes or infra: it runs
+    # without a click so the `flip` stage can record what merged, but stays NON-blocking
+    # (allow_failure: true overrides the job-level exit_codes for this source — main never blocks
+    # on validation). flip-ports (stage `flip`) consumes this job's validated.txt.
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      changes:
+        - projects/**/*
+        - infra/**/*
+      when: on_success
+      allow_failure: true
+    # Web/API trigger: requires an explicit VALIDATE_PROJECTS (the script fails loudly if
+    # it is missing) — used to re-validate specific ports on demand.
+    # Started by hand WITH a VALIDATE_PROJECTS list: runs automatically after lint (non-blocking).
+    - if: $CI_PIPELINE_SOURCE == "web" && $VALIDATE_PROJECTS
+      when: on_success
+      allow_failure: true
+    # Started by hand WITHOUT a list: stays manual (it could only exit 4).
+    - if: $CI_PIPELINE_SOURCE == "web"
+      when: manual
+      allow_failure: true
+  script:
+    - bash scripts/ci/validate_port.sh
+  artifacts:
+    name: "validate-port-$CI_COMMIT_SHORT_SHA"
+    when: always
+    expire_in: 30 days
+    paths:
+      - validated.txt
+      # Pipeline provenance (CI_PIPELINE_ID/CI_JOB_ID), written only on the normal path; flip-ports
+      # flips nothing unless this is present AND its pipeline matches flip's own.
+      - validated.meta
+      - results.txt
+      # Per-port (and base-image) full build/test output; kept out of the job log, uploaded
+      # always so a failure's full context survives even when the job fails or exits early.
+      - logs/
+
+# ---------------------------------------------------------------------------
+# Stage 3: flip — record each validated port as `ported` and push the commit to main.
+#
+# Runs ONLY on a default-branch push or a hand-started (web) pipeline — NEVER on an MR (an MR
+# validates and blocks, but must not flip; the flip records the result of the code AS MERGED).
+# It consumes validate-port's validated.txt from the SAME pipeline (needs:, optional — so when
+# validate-port did not run or produced nothing, flip-ports flips nothing and says so). The logic
+# lives in scripts/ci/flip_ports.sh so it can be tested off-server. `interruptible: false` and
+# `resource_group: flip` keep ONE flip at a time and never cancel one mid-push; the script's own
+# race guard refuses to push if main moved since this pipeline's commit. Pushing needs
+# CHERI_PIT_FLIP_TOKEN (a MASKED, PROTECTED CI variable the human creates — see the port report);
+# the commit carries NO `[skip ci]`, so its own main pipeline re-runs lint ("ported => validated"),
+# while recipe_changed.py keeps validate-port from re-selecting the status-only change.
+# ---------------------------------------------------------------------------
+
+flip-ports:
+  stage: flip
+  tags:
+    - morello
+  interruptible: false
+  resource_group: flip
+  variables:
+    GIT_DEPTH: "0"
+  needs:
+    - job: validate-port
+      artifacts: true
+      optional: true
+  rules:
+    # Default-branch push (post-merge), or a hand-started (web) run on main used to backfill.
+    # Never on MR pipelines: on an MR CI_COMMIT_BRANCH is empty, so this condition is false.
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && ($CI_PIPELINE_SOURCE == "push" || $CI_PIPELINE_SOURCE == "web")
+  script:
+    - bash scripts/ci/flip_ports.sh
+  artifacts:
+    name: "flip-$CI_COMMIT_SHORT_SHA"
+    when: always
+    expire_in: 30 days
+    paths:
+      - flip-summary.txt
+      - flip-commit.patch

@@ -1,0 +1,43 @@
+name: cfs
+homepage: https://github.com/nasa/cFS
+upstream:
+  repo: https://github.com/nasa/cFS.git
+  ref: 97dbe0ed2c73b6b2e8c19ac0c236a2b48a487993
+  version: 97dbe0ed (Bootes)
+language: c
+license: Apache-2.0
+difficulty: high
+status: ported
+kind: application
+cross_compile: false
+deps: []
+anti_patterns:
+- AP01
+- AP05
+- AP12
+- AP14
+- AP20
+- AP36
+- AP37
+- AP40
+- AP58
+- AP75
+- AP76
+ported_with: cheri-pit@0.1.0
+maintainer: SIFT
+metrics:
+  files_changed: 34
+  insertions: 601
+  deletions: 580
+  tests_passing: 2235
+  tests_total: 2235
+  cheri_faults: 0
+validation:
+  verdict: success
+  recipe_hash: 51751b0932e997ae7a5108e4c65df7ff8126beea04ddf5e0b20e2bbca39dd877
+  validated_at: '2026-10-14T20:11:33+00:00'
+  base_image_digest: sha256:7870cb683b8df18ffe41dd652040f1da2f051548e6a3e9416cfea5da88f731fd
+  runner: gitlab-ci:job/106970
+
+# Test time limit: measured 10.9 min on Morello LLVM 1.9 in CI (Oct 2026), ~3x margin, min 15m.
+test_timeout: 45m

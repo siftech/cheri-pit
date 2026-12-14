@@ -1,0 +1,2022 @@
+diff --git a/cmake/FindWrapAtomic.cmake b/cmake/FindWrapAtomic.cmake
+index 04768e64..455ce155 100644
+--- a/cmake/FindWrapAtomic.cmake
++++ b/cmake/FindWrapAtomic.cmake
+@@ -30,6 +30,15 @@ int main(int, char **)
+     (void)size_4.load(std::memory_order_relaxed);
+     (void)size_8.load(std::memory_order_relaxed);
+ 
++    // CHERI purecap: pointers are 128-bit capabilities, so std::atomic<void*>
++    // requires 128-bit atomic operations from libatomic.
++    volatile std::atomic<void *> size_ptr;
++    void *expected = nullptr;
++    void *desired = (void *)1;
++    size_ptr.store(nullptr, std::memory_order_relaxed);
++    (void)size_ptr.load(std::memory_order_relaxed);
++    size_ptr.compare_exchange_strong(expected, desired, std::memory_order_relaxed);
++
+     return 0;
+ }")
+ 
+@@ -42,9 +51,49 @@ if(NOT HAVE_STDATOMIC)
+     set(CMAKE_REQUIRED_LIBRARIES "${_req_libraries}")
+ endif()
+ 
++# CHERI purecap: pointers are 128-bit capabilities. std::atomic<void*> requires
++# 128-bit atomic operations (load/CAS/exchange) that the compiler may not inline,
++# even though sub-pointer-sized atomics work without libatomic. Test pointer-sized
++# atomics separately and force -latomic if needed.
++if(HAVE_STDATOMIC AND NOT HAVE_STDATOMIC_WITH_LIB)
++    set(atomic_ptr_test_sources "#include <atomic>
++int main() {
++    std::atomic<void *> p{nullptr};
++    void *expected = nullptr;
++    void *desired = (void *)1;
++    p.store(nullptr, std::memory_order_relaxed);
++    (void)p.load(std::memory_order_relaxed);
++    p.compare_exchange_strong(expected, desired, std::memory_order_relaxed);
++    (void)p.exchange(desired, std::memory_order_relaxed);
++    return 0;
++}")
++    check_cxx_source_compiles("${atomic_ptr_test_sources}" HAVE_PTRSIZED_ATOMIC)
++    if(NOT HAVE_PTRSIZED_ATOMIC)
++        set(_req_libraries "${CMAKE_REQUIRED_LIBRARIES}")
++        set(atomic_LIB "-latomic")
++        set(CMAKE_REQUIRED_LIBRARIES ${atomic_LIB})
++        check_cxx_source_compiles("${atomic_ptr_test_sources}" HAVE_PTRSIZED_ATOMIC_WITH_LIB)
++        set(CMAKE_REQUIRED_LIBRARIES "${_req_libraries}")
++        if(HAVE_PTRSIZED_ATOMIC_WITH_LIB)
++            set(HAVE_STDATOMIC_WITH_LIB TRUE)
++        endif()
++    endif()
++endif()
++
+ add_library(WrapAtomic::WrapAtomic INTERFACE IMPORTED)
+ if(HAVE_STDATOMIC_WITH_LIB)
+-    # atomic_LIB is already found above.
++    # A probe above (sub-pointer-sized OR pointer-sized std::atomic) genuinely
++    # required -latomic to link: the compiler emitted undefined __atomic_* calls
++    # that only libatomic resolves. Link it.
++    #
++    # CHERI purecap (CMAKE_SIZEOF_VOID_P GREATER 8): pointers are 128-bit
++    # capabilities, so std::atomic<void*> needs 128-bit atomics. On the Morello
++    # purecap toolchain the compiler INLINES these (HAVE_PTRSIZED_ATOMIC is TRUE),
++    # so HAVE_STDATOMIC_WITH_LIB stays FALSE and no library is linked — there is
++    # no purecap libatomic in the musl sysroot. We deliberately do NOT add an
++    # unconditional -latomic for GREATER 8: the probe, not the pointer width,
++    # decides. A toolchain that truly needs it fails HAVE_PTRSIZED_ATOMIC above,
++    # sets HAVE_STDATOMIC_WITH_LIB, and takes this branch. See AP11.
+     target_link_libraries(WrapAtomic::WrapAtomic INTERFACE ${atomic_LIB})
+ endif()
+ 
+diff --git a/src/3rdparty/forkfd/forkfd.c b/src/3rdparty/forkfd/forkfd.c
+index 465258e8..4f98cbd4 100644
+--- a/src/3rdparty/forkfd/forkfd.c
++++ b/src/3rdparty/forkfd/forkfd.c
+@@ -512,7 +512,7 @@ static void cleanup()
+     }
+ }
+ 
+-static void forkfd_initialize()
++static void forkfd_initialize(void)
+ {
+ #if defined(HAVE_BROKEN_WAITID)
+     pid_t pid = fork();
+diff --git a/src/3rdparty/harfbuzz-ng/src/hb-null.hh b/src/3rdparty/harfbuzz-ng/src/hb-null.hh
+index 3588f6ab..23e0ad56 100644
+--- a/src/3rdparty/harfbuzz-ng/src/hb-null.hh
++++ b/src/3rdparty/harfbuzz-ng/src/hb-null.hh
+@@ -38,6 +38,12 @@
+ /* Global nul-content Null pool.  Enlarge as necessary. */
+ 
+ #define HB_NULL_POOL_SIZE 640
++#if defined(__CHERI_PURE_CAPABILITY__)
++// CHERI purecap: pointers are 16 bytes, expanding structs that contain pointers.
++// kern_subtable_accelerator_data_t exceeds 640 bytes due to larger hb_bit_set_t.
++#undef HB_NULL_POOL_SIZE
++#define HB_NULL_POOL_SIZE 1024
++#endif
+ 
+ template <typename T, typename>
+ struct _hb_has_min_size : hb_false_type {};
+diff --git a/src/3rdparty/pcre2/src/config.h b/src/3rdparty/pcre2/src/config.h
+index 72518dca..e7c23401 100644
+--- a/src/3rdparty/pcre2/src/config.h
++++ b/src/3rdparty/pcre2/src/config.h
+@@ -31,7 +31,7 @@
+ 
+     For non-x86 platforms we stick to the __GNUC__ compilers only.
+ */
+-#if !defined(PCRE2_DISABLE_JIT) && (\
++#if !defined(PCRE2_DISABLE_JIT) && !defined(__CHERI_PURE_CAPABILITY__) && (\
+     /* ARM */ \
+     (defined(__GNUC__) \
+         && (defined(__ARM_ARCH_7__) || defined(__ARM_ARCH_7A__) || defined(__aarch64__))) \
+diff --git a/src/3rdparty/pcre2/src/pcre2_serialize.c b/src/3rdparty/pcre2/src/pcre2_serialize.c
+index f10a3fa0..b7001fe1 100644
+--- a/src/3rdparty/pcre2/src/pcre2_serialize.c
++++ b/src/3rdparty/pcre2/src/pcre2_serialize.c
+@@ -108,7 +108,12 @@ bytes = memctl->malloc(total_size + sizeof(pcre2_memctl), memctl->memory_data);
+ if (bytes == NULL) return PCRE2_ERROR_NOMEMORY;
+ 
+ /* The controller is stored as a hidden parameter. */
+-memcpy(bytes, memctl, sizeof(pcre2_memctl));
++/* CHERI: use a properly-typed pointer for the memcpy so the compiler knows the
++   destination is capability-aligned (malloc always returns aligned memory). */
++{
++pcre2_memctl *memctl_dst = (pcre2_memctl *)bytes;
++memcpy(memctl_dst, memctl, sizeof(pcre2_memctl));
++}
+ bytes += sizeof(pcre2_memctl);
+ 
+ data = (pcre2_serialized_data *)bytes;
+diff --git a/src/corelib/global/qglobal.cpp b/src/corelib/global/qglobal.cpp
+index c2dbaddd..f4a31643 100644
+--- a/src/corelib/global/qglobal.cpp
++++ b/src/corelib/global/qglobal.cpp
+@@ -376,6 +376,30 @@ Q_LOGGING_CATEGORY(lcNativeInterface, "qt.nativeinterface")
+ 
+ QT_END_NAMESPACE
+ 
++#if defined(__CHERI_PURE_CAPABILITY__) && QT_CONFIG(broken_threadlocal_dtors)
++// CHERI/Morello + musl: the musl C library provides neither __cxa_thread_atexit
++// nor __cxa_thread_atexit_impl. libc++abi's __cxa_thread_atexit nevertheless
++// references __cxa_thread_atexit_impl through the PLT; with the symbol absent, the
++// PLT slot resolves to garbage and the first non-trivially-destructible
++// thread_local object (e.g. the ZoneNameReader in qtimezoneprivate_tz.cpp, or the
++// animation-driver thread_local) jumps into unmapped/non-code memory and faults
++// with CHERITAG (si_code 0xa). This breaks every code path that instantiates such a
++// thread_local — the datetime and animation test clusters, among others.
++//
++// Provide the missing hook once, here in QtCore (linked by everything), forwarding
++// to musl's __cxa_atexit. Destructors then run at process exit rather than thread
++// exit; for the long-lived singletons that use this pattern that difference is
++// benign, and it is strictly better than crashing. Declared weak so a future musl
++// that supplies the symbol wins. See QTBUG-129846 for the ordering discussion.
++extern "C" int __cxa_atexit(void (*)(void *), void *, void *) noexcept;
++extern "C" void *__dso_handle;
++extern "C" Q_DECL_EXPORT __attribute__((weak))
++int __cxa_thread_atexit_impl(void (*func)(void *), void *obj, void *dso) noexcept
++{
++    return __cxa_atexit(func, obj, dso ? dso : &__dso_handle);
++}
++#endif
++
+ #ifndef QT_NO_QOBJECT
+ #include "moc_qnamespace.cpp"
+ #endif
+diff --git a/src/corelib/global/qlogging.cpp b/src/corelib/global/qlogging.cpp
+index 8021af7e..331bfdac 100644
+--- a/src/corelib/global/qlogging.cpp
++++ b/src/corelib/global/qlogging.cpp
+@@ -57,6 +57,10 @@
+ # include "private/qcore_unix_p.h"
+ #endif
+ 
++#if defined(Q_OS_LINUX) && defined(__CHERI_PURE_CAPABILITY__)
++# include <sys/prctl.h>   // AP79: PR_GET_NAME for the calling thread
++#endif
++
+ #ifdef Q_OS_WASM
+ #include <emscripten/emscripten.h>
+ #endif
+@@ -208,7 +212,17 @@ static bool isFatal(QtMsgType msgType)
+ static bool qt_append_thread_name_to(QString &message)
+ {
+     std::array<char, 16> name{};
+-    if (pthread_getname_np(pthread_self(), name.data(), name.size()) == 0) {
++#if defined(Q_OS_LINUX) && defined(__CHERI_PURE_CAPABILITY__)
++    // AP79: on musl purecap, pthread_getname_np(pthread_self(), ...) reaches the
++    // kernel's variadic prctl with an untagged buffer pointer and is rejected with
++    // EFAULT. For the calling thread, issue PR_GET_NAME directly so the kernel
++    // receives a valid capability. (Other-thread naming is unaffected; this helper
++    // only ever queries the calling thread.)
++    const int rc = prctl(PR_GET_NAME, name.data());
++#else
++    const int rc = pthread_getname_np(pthread_self(), name.data(), name.size());
++#endif
++    if (rc == 0) {
+         QUtf8StringView threadName(name.data());
+         if (!threadName.isEmpty()) {
+             message.append(threadName);
+diff --git a/src/corelib/global/qrandom.cpp b/src/corelib/global/qrandom.cpp
+index 8462ec54..ffe5d328 100644
+--- a/src/corelib/global/qrandom.cpp
++++ b/src/corelib/global/qrandom.cpp
+@@ -1286,9 +1286,16 @@ static qsizetype callFillBuffer(FillBufferType f, T *v)
+ QRandomGenerator::InitialRandomData qt_initial_random_value() noexcept
+ {
+ #if QT_CONFIG(getauxval) && defined(AT_RANDOM)
++#if defined(__CHERI_PURE_CAPABILITY__)
++    // AP01: getauxval() returns unsigned long (8 bytes) which cannot hold a CHERI
++    // capability (16 bytes). The AT_RANDOM address cannot be safely dereferenced
++    // after round-tripping through unsigned long. Skip and use other random sources.
++    (void)0;
++#else
+     auto at_random_ptr = reinterpret_cast<size_t *>(getauxval(AT_RANDOM));
+     if (at_random_ptr)
+         return qFromUnaligned<QRandomGenerator::InitialRandomData>(at_random_ptr);
++#endif
+ #endif
+ 
+     // bypass the hardware RNG, which would mean initializing qsimd.cpp
+diff --git a/src/corelib/global/qsimd.cpp b/src/corelib/global/qsimd.cpp
+index b9c7bf58..a80f67c1 100644
+--- a/src/corelib/global/qsimd.cpp
++++ b/src/corelib/global/qsimd.cpp
+@@ -19,7 +19,7 @@
+ #endif
+ #include <assert.h>
+ 
+-#ifdef Q_OS_LINUX
++#if defined(Q_OS_LINUX) && !defined(__CHERI_PURE_CAPABILITY__)
+ #  include "../testlib/3rdparty/valgrind/valgrind_p.h"
+ #endif
+ 
+diff --git a/src/corelib/global/qtypes.cpp b/src/corelib/global/qtypes.cpp
+index 4edbc63c..3ecb29b4 100644
+--- a/src/corelib/global/qtypes.cpp
++++ b/src/corelib/global/qtypes.cpp
+@@ -499,9 +499,20 @@ static_assert(std::numeric_limits<float>::radix == 2,
+                   "Qt assumes binary IEEE 754 floating point");
+ 
+ // not required by the definition of size_t, but we depend on this
++#ifndef __CHERI_PURE_CAPABILITY__
++// On CHERI purecap, sizeof(size_t)==8 but sizeof(void*)==16 (capabilities are 128-bit).
++// Also, qsizetype (QIntegerForSize<8>::Signed = long long) differs from
++// qptrdiff (ptrdiff_t = long) even though both are 64-bit — they are distinct types.
+ static_assert(sizeof(size_t) == sizeof(void *), "size_t and a pointer don't have the same size");
+ static_assert(sizeof(size_t) == sizeof(qsizetype)); // implied by the definition
+ static_assert((std::is_same<qsizetype, qptrdiff>::value));
++#else
++// CHERI purecap: size_t is 64-bit, void* is 128-bit capability — different sizes.
++// Verify the CHERI-specific invariants instead:
++static_assert(sizeof(size_t) == 8, "CHERI: size_t should be 64-bit");
++static_assert(sizeof(void *) == 16, "CHERI: pointers should be 128-bit capabilities");
++static_assert(sizeof(size_t) == sizeof(qsizetype)); // both 64-bit
++#endif
+ static_assert(std::is_same_v<std::size_t, size_t>);
+ 
+ #if defined(QT_COMPILER_SUPPORTS_INT128) && !defined(QT_NO_INT128)
+diff --git a/src/corelib/global/qtypes.h b/src/corelib/global/qtypes.h
+index 96974636..e36ef3c9 100644
+--- a/src/corelib/global/qtypes.h
++++ b/src/corelib/global/qtypes.h
+@@ -227,9 +227,21 @@ template <>    struct QIntegerForSize<16> { typedef quint128 Unsigned; typedef q
+ template <class T> struct QIntegerForSizeof: QIntegerForSize<sizeof(T)> { };
+ typedef QIntegerForSize<Q_PROCESSOR_WORDSIZE>::Signed qregisterint;
+ typedef QIntegerForSize<Q_PROCESSOR_WORDSIZE>::Unsigned qregisteruint;
++#if defined(__CHERI_PURE_CAPABILITY__)
++// On CHERI purecap, sizeof(void*)==16, so QIntegerForSize<16> gives __uint128_t.
++// But quintptr must be a capability type (uintptr_t = unsigned __intcap) to carry
++// provenance metadata for CHERI builtins and pointer round-trips (AP15).
++// qintptr is intptr_t (128-bit capability, can round-trip a pointer).
++// qptrdiff is ptrdiff_t (64-bit, pointer differences are address-width, not
++// capability-width -- the CHERI address space is 64-bit).
++typedef uintptr_t quintptr;
++typedef intptr_t qintptr;
++typedef ptrdiff_t qptrdiff;
++#else
+ typedef QIntegerForSizeof<void *>::Unsigned quintptr;
+ typedef QIntegerForSizeof<void *>::Signed qptrdiff;
+ typedef qptrdiff qintptr;
++#endif
+ using qsizetype = QIntegerForSizeof<std::size_t>::Signed;
+ 
+ // These custom definitions are necessary as we're not defining our
+diff --git a/src/corelib/io/qfilesystemengine_unix.cpp b/src/corelib/io/qfilesystemengine_unix.cpp
+index 74a30c63..b6012d90 100644
+--- a/src/corelib/io/qfilesystemengine_unix.cpp
++++ b/src/corelib/io/qfilesystemengine_unix.cpp
+@@ -62,7 +62,9 @@
+ #if defined(Q_OS_LINUX)
+ #  include <sys/ioctl.h>
+ #  include <sys/sendfile.h>
+-#  include <linux/fs.h>
++#  if __has_include(<linux/fs.h>)
++#    include <linux/fs.h>
++#  endif
+ 
+ // in case linux/fs.h is too old and doesn't define it:
+ #ifndef FICLONE
+diff --git a/src/corelib/io/qprocess_unix.cpp b/src/corelib/io/qprocess_unix.cpp
+index 67eba636..b73b386e 100644
+--- a/src/corelib/io/qprocess_unix.cpp
++++ b/src/corelib/io/qprocess_unix.cpp
+@@ -405,14 +405,23 @@ QChildProcess::CharPointerList::CharPointerList(const QString &program, const QS
+ 
+     // we abuse the pointer array to store offsets first (QByteArray will
+     // reallocate, after all)
++#if defined(__CHERI_PURE_CAPABILITY__)
++    // AP01: Use uintptr_t intermediate to create DDC-derived capabilities for temporary offsets
++    pointers[0] = reinterpret_cast<char *>(static_cast<uintptr_t>(0));
++#else
+     pointers[0] = reinterpret_cast<char *>(0);
++#endif
+     data = QFile::encodeName(program);
+     data += '\0';
+ 
+     const auto end = args.end();
+     auto it = args.begin();
+     for (qsizetype i = 1; it != end; ++it, ++i) {
++#if defined(__CHERI_PURE_CAPABILITY__)
++        pointers[i] = reinterpret_cast<char *>(static_cast<uintptr_t>(data.size()));
++#else
+         pointers[i] = reinterpret_cast<char *>(data.size());
++#endif
+         data += QFile::encodeName(*it);
+         data += '\0';
+     }
+@@ -437,7 +446,11 @@ QChildProcess::CharPointerList::CharPointerList(const QProcessEnvironmentPrivate
+     for (qsizetype i = 0; it != end; ++it, ++i) {
+         // we abuse the pointer array to store offsets first (QByteArray will
+         // reallocate, after all)
++#if defined(__CHERI_PURE_CAPABILITY__)
++        pointers[i] = reinterpret_cast<char *>(static_cast<uintptr_t>(data.size()));
++#else
+         pointers[i] = reinterpret_cast<char *>(data.size());
++#endif
+ 
+         data += it.key();
+         data += '=';
+diff --git a/src/corelib/io/qresource.cpp b/src/corelib/io/qresource.cpp
+index eb389815..6e1708fe 100644
+--- a/src/corelib/io/qresource.cpp
++++ b/src/corelib/io/qresource.cpp
+@@ -1740,11 +1740,25 @@ static auto mappingBoundaries(const void *location, qsizetype size)
+ 
+     const quintptr pageMask = getpagesize() - 1;
+     quintptr data = quintptr(location);
++#if defined(__CHERI_PURE_CAPABILITY__)
++    // AP50: Use ptraddr_t for address arithmetic to avoid ambiguous provenance
++    // between two capability-typed operands in bitwise expressions.
++    ptraddr_t dataAddr = __builtin_cheri_address_get(data);
++    ptraddr_t pageMaskAddr = static_cast<ptraddr_t>(pageMask);
++    ptraddr_t beginAddr = dataAddr & ~pageMaskAddr;
++    ptraddr_t endAddr = (dataAddr + size + pageMaskAddr) & ~pageMaskAddr;
++    quintptr begin = __builtin_cheri_address_set(data, beginAddr);
++    quintptr end = __builtin_cheri_address_set(data, endAddr);
++    r.begin = reinterpret_cast<void *>(begin);
++    r.size = endAddr - beginAddr;
++    r.offset = dataAddr & pageMaskAddr;
++#else
+     quintptr begin = data & ~pageMask;
+     quintptr end = (data + size + pageMask) & ~pageMask;
+     r.begin = reinterpret_cast<void *>(begin);
+     r.size = end - begin;
+     r.offset = data & pageMask;
++#endif
+     return r;
+ }
+ 
+diff --git a/src/corelib/kernel/qeventloop.cpp b/src/corelib/kernel/qeventloop.cpp
+index 9f069b0c..d9edb6d7 100644
+--- a/src/corelib/kernel/qeventloop.cpp
++++ b/src/corelib/kernel/qeventloop.cpp
+@@ -441,7 +441,13 @@ QEventLoopLocker::~QEventLoopLocker()
+     \internal
+ */
+ QEventLoopLocker::QEventLoopLocker(void *ptr, Type t) noexcept
++#if defined(__CHERI_PURE_CAPABILITY__)
++    // AP50: Avoid binary expression on two capability-typed operands;
++    // OR the type tag into the address component of the pointer capability.
++    : p{__builtin_cheri_address_set(quintptr(ptr), __builtin_cheri_address_get(quintptr(ptr)) | static_cast<ptraddr_t>(t))}
++#else
+     : p{quintptr(ptr) | quintptr(t)}
++#endif
+ {
+     visit([](auto p) { p->d_func()->ref(); });
+ }
+diff --git a/src/corelib/kernel/qeventloop.h b/src/corelib/kernel/qeventloop.h
+index 86d4ce0b..392787d6 100644
+--- a/src/corelib/kernel/qeventloop.h
++++ b/src/corelib/kernel/qeventloop.h
+@@ -87,8 +87,13 @@ private:
+     explicit QEventLoopLocker(void *ptr, Type t) noexcept;
+     quintptr p;
+     static constexpr quintptr TypeMask = 0x3;
++#if defined(__CHERI_PURE_CAPABILITY__)
++    Type type() const { return Type(__builtin_cheri_address_get(p) & TypeMask); }
++    void *pointer() const { return reinterpret_cast<void *>(__builtin_cheri_address_set(p, __builtin_cheri_address_get(p) & ~TypeMask)); }
++#else
+     Type type() const { return Type(p & TypeMask); }
+     void *pointer() const { return reinterpret_cast<void *>(p & ~TypeMask); }
++#endif
+     template <typename Func>
+     void visit(Func func) const;
+ };
+diff --git a/src/corelib/kernel/qmetatype.h b/src/corelib/kernel/qmetatype.h
+index 2a520fc6..b7aacb34 100644
+--- a/src/corelib/kernel/qmetatype.h
++++ b/src/corelib/kernel/qmetatype.h
+@@ -2082,6 +2082,21 @@ public:
+                 if (begin == end)
+                     break;
+ 
++#if defined(__CHERI_PURE_CAPABILITY__)
++                // On CHERI purecap, clang's __PRETTY_FUNCTION__ renders pointer/reference
++                // types with a trailing `__capability` qualifier (e.g. `Foo * __capability`).
++                // That qualifier is not part of the Qt metatype name; stripping it keeps the
++                // runtime type name equal to the moc-generated signature, so QMetaType::fromName
++                // and invokeMethod() argument matching work. skipToken only matches a whole
++                // token (checks the trailing boundary), so this won't eat an identifier that
++                // merely starts with "__capability".
++                if (skipToken(begin, end, "__capability")) {
++                    if (begin == end)
++                        break;
++                    continue;
++                }
++#endif
++
+                 normalizeIntegerTypes(begin, end);
+                 if (begin == end)
+                     break;
+@@ -2202,6 +2217,24 @@ public:
+ 
+         bool spaceSkiped = true;
+         while (begin != end) {
++#if defined(__CHERI_PURE_CAPABILITY__)
++            // On CHERI purecap, clang's __PRETTY_FUNCTION__ renders pointer/reference
++            // types with a trailing `__capability` qualifier (e.g. `Foo *__capability`).
++            // That qualifier is not part of the Qt metatype name and must be stripped so
++            // the runtime type name matches the moc-generated signature (otherwise
++            // QMetaType::fromName / invokeMethod argument matching fails). Treat it as a
++            // no-op token wherever it appears.
++            {
++                const char *probe = begin;
++                if (skipToken(probe, end, "__capability")) {
++                    begin = probe;
++                    spaceSkiped = true;
++                    if (begin == end)
++                        break;
++                    continue;
++                }
++            }
++#endif
+             char c = *begin++;
+             if (is_space(c)) {
+                 spaceSkiped = true;
+diff --git a/src/corelib/kernel/qobject.cpp b/src/corelib/kernel/qobject.cpp
+index 45698a30..aebd5147 100644
+--- a/src/corelib/kernel/qobject.cpp
++++ b/src/corelib/kernel/qobject.cpp
+@@ -344,16 +344,15 @@ void QObjectPrivate::ConnectionData::removeConnection(QObjectPrivate::Connection
+         c->prevConnectionList->nextConnectionList.storeRelaxed(n);
+     c->prevConnectionList = nullptr;
+ 
+-    Q_ASSERT(c != static_cast<Connection *>(orphaned.load(std::memory_order_relaxed)));
++    Q_ASSERT(c != static_cast<Connection *>(TaggedSignalVector(orphaned.load(std::memory_order_relaxed))));
+     // add c to orphanedConnections
+-    TaggedSignalVector o = nullptr;
+     /* No ABA issue here: When adding a node, we only care about the list head, it doesn't
+      * matter if the tail changes.
+      */
+-    o = orphaned.load(std::memory_order_acquire);
++    void *oRaw = orphaned.load(std::memory_order_acquire);
+     do {
+-        c->nextInOrphanList = o;
+-    } while (!orphaned.compare_exchange_strong(o, TaggedSignalVector(c), std::memory_order_release));
++        c->nextInOrphanList = TaggedSignalVector(oRaw);
++    } while (!orphaned.compare_exchange_strong(oRaw, TaggedSignalVector(c).raw(), std::memory_order_release));
+ 
+ #ifndef QT_NO_DEBUG
+     found = false;
+@@ -382,7 +381,7 @@ void QObjectPrivate::ConnectionData::cleanOrphanedConnectionsImpl(QObject *sende
+         // Since ref == 1, no activate() is in process since we locked the mutex. That implies,
+         // that nothing can reference the orphaned connection objects anymore and they can
+         // be safely deleted
+-        c = orphaned.exchange(nullptr, std::memory_order_relaxed);
++        c = TaggedSignalVector(orphaned.exchange(nullptr, std::memory_order_relaxed));
+     }
+     if (c) {
+         // Deleting c might run arbitrary user code, so we must not hold the lock
+diff --git a/src/corelib/kernel/qobject_p_p.h b/src/corelib/kernel/qobject_p_p.h
+index dee71643..5180ad08 100644
+--- a/src/corelib/kernel/qobject_p_p.h
++++ b/src/corelib/kernel/qobject_p_p.h
+@@ -38,12 +38,70 @@ Q_DECLARE_TYPEINFO(QObjectPrivate::ConnectionList, Q_RELOCATABLE_TYPE);
+ 
+ struct QObjectPrivate::TaggedSignalVector
+ {
++#if defined(__CHERI_PURE_CAPABILITY__)
++    // AP15: On CHERI purecap a pointer is a 128-bit capability. Masking its
++    // integer representation (the non-CHERI `c & ~1`) clears the tag and faults.
++    // We must NOT, however, carry the tag in a SEPARATE field: that makes the
++    // struct two capabilities wide (32 bytes), so std::atomic<TaggedSignalVector>
++    // is no longer lock-free and the compiler emits generic __atomic_* library
++    // calls that need a purecap libatomic absent from the musl sysroot.
++    //
++    // Instead keep a single capability and store the 1-bit discriminant in bit 0
++    // of its ADDRESS via __builtin_cheri_address_get/set. Address manipulation
++    // preserves the tag and bounds (verified on Morello), the objects are at
++    // least 2-byte aligned so bit 0 is free, and the struct stays 16 bytes — so
++    // the atomic is lock-free, exactly as the non-CHERI single-quintptr form.
++    // The discriminant bit lives in bit 0 of the capability's ADDRESS, set/cleared via
++    // __builtin_cheri_address_set/get so the capability tag and bounds are preserved.
++    //
++    // NOTE: the owning std::atomic (ConnectionData::orphaned) is std::atomic<void *>, NOT
++    // std::atomic<TaggedSignalVector>. On Morello an atomic whose value type is a *struct*
++    // (even a 16-byte one wrapping a single capability) is treated as a 128-bit integer blob:
++    // it is lock-free but the capability TAG is stripped on every load/store/exchange/CAS,
++    // so the pointer read back faults with CHERITAG (0xa) on dereference. An atomic whose
++    // value type is a capability type (void */uintptr_t) uses capability-aware atomics and
++    // preserves the tag. TaggedSignalVector is therefore a thin view that converts to/from
++    // the raw void * stored in the atomic.
++    void *c;
++
++    static void *tagged(void *v, unsigned bit) noexcept
++    {
++        ptraddr_t a = __builtin_cheri_address_get(v);
++        return __builtin_cheri_address_set(v, (a & ~(ptraddr_t)0x1u) | bit);
++    }
++    TaggedSignalVector() = default;
++    TaggedSignalVector(std::nullptr_t) noexcept : c(nullptr) {}
++    TaggedSignalVector(Connection *v) noexcept : c(tagged(v, 0))
++    { Q_ASSERT(v && (__builtin_cheri_address_get(v) & 0x1) == 0); }
++    TaggedSignalVector(SignalVector *v) noexcept : c(tagged(v, 1))
++    { Q_ASSERT(v); }
++    // Wrap/unwrap the raw capability stored in std::atomic<void *>.
++    explicit TaggedSignalVector(void *raw) noexcept : c(raw) {}
++    void *raw() const noexcept { return c; }
++    explicit operator SignalVector *() const noexcept
++    {
++        if (__builtin_cheri_address_get(c) & 0x1)
++            return static_cast<SignalVector *>(tagged(c, 0));
++        return nullptr;
++    }
++    explicit operator Connection *() const noexcept
++    {
++        if (__builtin_cheri_address_get(c) & 0x1)
++            return nullptr;
++        return static_cast<Connection *>(c);
++    }
++    operator uintptr_t() const noexcept { return reinterpret_cast<uintptr_t>(c); }
++#else
+     quintptr c;
+ 
+     TaggedSignalVector() = default;
+     TaggedSignalVector(std::nullptr_t) noexcept : c(0) {}
+     TaggedSignalVector(Connection *v) noexcept : c(reinterpret_cast<quintptr>(v)) { Q_ASSERT(v && (reinterpret_cast<quintptr>(v) & 0x1) == 0);   }
+     TaggedSignalVector(SignalVector *v) noexcept : c(reinterpret_cast<quintptr>(v) | quintptr(1u)) { Q_ASSERT(v); }
++    // Wrap/unwrap the raw pointer stored in std::atomic<void *>, so the atomic member and all
++    // its access sites are identical on CHERI and non-CHERI.
++    explicit TaggedSignalVector(void *raw) noexcept : c(reinterpret_cast<quintptr>(raw)) {}
++    void *raw() const noexcept { return reinterpret_cast<void *>(c); }
+     explicit operator SignalVector *() const noexcept
+     {
+         if (c & 0x1)
+@@ -55,6 +113,7 @@ struct QObjectPrivate::TaggedSignalVector
+         return reinterpret_cast<Connection *>(c);
+     }
+     operator uintptr_t() const noexcept { return c; }
++#endif
+ };
+ 
+ struct QObjectPrivate::ConnectionOrSignalVector
+@@ -144,12 +203,14 @@ struct QObjectPrivate::ConnectionData
+     QAtomicPointer<SignalVector> signalVector;
+     Connection *senders = nullptr;
+     Sender *currentSender = nullptr; // object currently activating the object
+-    std::atomic<TaggedSignalVector> orphaned = {nullptr};
++    // Stored as a raw void * (a capability type) rather than std::atomic<TaggedSignalVector>:
++    // on Morello a struct-typed atomic strips the capability tag (see TaggedSignalVector).
++    std::atomic<void *> orphaned = {nullptr};
+ 
+     ~ConnectionData()
+     {
+         Q_ASSERT(ref.loadRelaxed() == 0);
+-        TaggedSignalVector c = orphaned.exchange(nullptr, std::memory_order_relaxed);
++        TaggedSignalVector c{orphaned.exchange(nullptr, std::memory_order_relaxed)};
+         if (c)
+             deleteOrphaned(c);
+         SignalVector *v = signalVector.loadRelaxed();
+@@ -207,14 +268,13 @@ struct QObjectPrivate::ConnectionData
+ 
+         signalVector.storeRelaxed(newVector);
+         if (vector) {
+-            TaggedSignalVector o = nullptr;
+             /* No ABA issue here: When adding a node, we only care about the list head, it doesn't
+              * matter if the tail changes.
+              */
+-            o = orphaned.load(std::memory_order_acquire);
++            void *oRaw = orphaned.load(std::memory_order_acquire);
+             do {
+-                vector->nextInOrphanList = o;
+-            } while (!orphaned.compare_exchange_strong(o, TaggedSignalVector(vector), std::memory_order_release));
++                vector->nextInOrphanList = TaggedSignalVector(oRaw);
++            } while (!orphaned.compare_exchange_strong(oRaw, TaggedSignalVector(vector).raw(), std::memory_order_release));
+         }
+     }
+     int signalVectorCount() const
+diff --git a/src/corelib/kernel/qproperty.cpp b/src/corelib/kernel/qproperty.cpp
+index 20219994..9939ca8c 100644
+--- a/src/corelib/kernel/qproperty.cpp
++++ b/src/corelib/kernel/qproperty.cpp
+@@ -103,8 +103,17 @@ struct QPropertyDelayedNotifications
+         *delayed = QPropertyProxyBindingData { bindingData->d_ptr, bindingData, propertyData };
+         ++data->used;
+         // preserve the binding bit for faster access
++#if defined(__CHERI_PURE_CAPABILITY__)
++        // AP50: Extract address component for bitwise ops to avoid ambiguous provenance
++        quintptr bindingBit = static_cast<quintptr>(__builtin_cheri_address_get(bindingData->d_ptr) & static_cast<ptraddr_t>(QPropertyBindingData::BindingBit));
++        ptraddr_t addrDelayed = __builtin_cheri_address_get(reinterpret_cast<quintptr>(delayed));
++        bindingData->d_ptr = __builtin_cheri_address_set(
++            reinterpret_cast<quintptr>(delayed),
++            addrDelayed | static_cast<ptraddr_t>(QPropertyBindingData::DelayedNotificationBit) | static_cast<ptraddr_t>(bindingBit));
++#else
+         quintptr bindingBit = bindingData->d_ptr & QPropertyBindingData::BindingBit;
+         bindingData->d_ptr = reinterpret_cast<quintptr>(delayed) | QPropertyBindingData::DelayedNotificationBit | bindingBit;
++#endif
+         Q_ASSERT(bindingData->d_ptr > 3);
+         if (!bindingBit) {
+             if (auto observer = reinterpret_cast<QPropertyObserver *>(delayed->d_ptr))
+@@ -154,13 +163,23 @@ struct QPropertyDelayedNotifications
+      */
+     void notify(qsizetype index) {
+         auto *delayed = delayedProperties + index;
++#if defined(__CHERI_PURE_CAPABILITY__)
++        if (__builtin_cheri_address_get(delayed->d_ptr) & static_cast<ptraddr_t>(QPropertyBindingData::BindingBit))
++#else
+         if (delayed->d_ptr  & QPropertyBindingData::BindingBit)
++#endif
+             return; // already handled
+         if (!delayed->originalBindingData)
+             return;
+         delayed->originalBindingData = nullptr;
+ 
++#if defined(__CHERI_PURE_CAPABILITY__)
++        QPropertyObserverPointer observer  { reinterpret_cast<QPropertyObserver *>(
++            __builtin_cheri_address_set(delayed->d_ptr,
++                __builtin_cheri_address_get(delayed->d_ptr) & ~static_cast<ptraddr_t>(QPropertyBindingData::DelayedNotificationBit))) };
++#else
+         QPropertyObserverPointer observer  { reinterpret_cast<QPropertyObserver *>(delayed->d_ptr & ~QPropertyBindingData::DelayedNotificationBit) };
++#endif
+         delayed->d_ptr = 0;
+ 
+         if (observer)
+@@ -2252,7 +2271,13 @@ struct QBindingStoragePrivate
+         QPropertyBindingData bindingData;
+     };
+     static_assert(alignof(Pair) == alignof(void *));
++#ifndef __CHERI_PURE_CAPABILITY__
++    // On CHERI purecap, alignof(size_t)==8 but alignof(void*)==16.
+     static_assert(alignof(size_t) == alignof(void *));
++#else
++    static_assert(alignof(size_t) == 8);
++    static_assert(alignof(void *) == 16);
++#endif
+ 
+     QBindingStorageData *&d;
+ 
+diff --git a/src/corelib/kernel/qproperty.h b/src/corelib/kernel/qproperty.h
+index ec0f8a9d..432704e8 100644
+--- a/src/corelib/kernel/qproperty.h
++++ b/src/corelib/kernel/qproperty.h
+@@ -866,7 +866,14 @@ public:
+         // function to retrieve the metatype from data
+         Q_ASSERT(iface->getter);
+         QMetaType result;
++#if defined(__CHERI_PURE_CAPABILITY__)
++        // AP15: Set the flag bit in the address component while preserving provenance
++        iface->getter(data, reinterpret_cast<void *>(
++            __builtin_cheri_address_set(reinterpret_cast<quintptr>(&result),
++                __builtin_cheri_address_get(reinterpret_cast<quintptr>(&result)) | static_cast<ptraddr_t>(QtPrivate::QBindableInterface::MetaTypeAccessorFlag))));
++#else
+         iface->getter(data, reinterpret_cast<void *>(quintptr(&result) | QtPrivate::QBindableInterface::MetaTypeAccessorFlag));
++#endif
+         return result;
+     }
+ 
+diff --git a/src/corelib/kernel/qproperty_p.h b/src/corelib/kernel/qproperty_p.h
+index 784184b4..25246dc2 100644
+--- a/src/corelib/kernel/qproperty_p.h
++++ b/src/corelib/kernel/qproperty_p.h
+@@ -466,17 +466,37 @@ inline void QPropertyBindingDataPointer::fixupAfterMove(QtPrivate::QPropertyBind
+     // If QPropertyBindingData has been moved, and it has an observer
+     // we have to adjust the firstObserver's prev pointer to point to
+     // the moved to QPropertyBindingData's d_ptr
++#if defined(__CHERI_PURE_CAPABILITY__)
++    if (__builtin_cheri_address_get(d) & static_cast<ptraddr_t>(QtPrivate::QPropertyBindingData::BindingBit))
++#else
+     if (d & QtPrivate::QPropertyBindingData::BindingBit)
++#endif
+         return; // nothing to do if the observer is stored in the binding
++#if defined(__CHERI_PURE_CAPABILITY__)
++    // AP15: d contains tag bits in low bits of address — clear them to recover pointer
++    if (auto observer = reinterpret_cast<QPropertyObserver *>(
++            __builtin_cheri_address_set(d,
++                __builtin_cheri_address_get(d) & ~(static_cast<ptraddr_t>(QtPrivate::QPropertyBindingData::BindingBit)|static_cast<ptraddr_t>(QtPrivate::QPropertyBindingData::DelayedNotificationBit)))))
++        observer->prev = reinterpret_cast<QPropertyObserver **>(&d);
++#else
+     if (auto observer = reinterpret_cast<QPropertyObserver *>(d))
+         observer->prev = reinterpret_cast<QPropertyObserver **>(&d);
++#endif
+ }
+ 
+ inline QPropertyObserverPointer QPropertyBindingDataPointer::firstObserver() const
+ {
+     if (auto *b = binding())
+         return b->firstObserver;
++#if defined(__CHERI_PURE_CAPABILITY__)
++    // AP15: d() may contain tag bits — clear them to recover pointer
++    quintptr dd = ptr->d();
++    return { reinterpret_cast<QPropertyObserver *>(
++        __builtin_cheri_address_set(dd,
++            __builtin_cheri_address_get(dd) & ~(static_cast<ptraddr_t>(QtPrivate::QPropertyBindingData::BindingBit)|static_cast<ptraddr_t>(QtPrivate::QPropertyBindingData::DelayedNotificationBit)))) };
++#else
+     return { reinterpret_cast<QPropertyObserver *>(ptr->d()) };
++#endif
+ }
+ 
+ /*!
+diff --git a/src/corelib/kernel/qpropertyprivate.h b/src/corelib/kernel/qpropertyprivate.h
+index bbdcd5f4..359af521 100644
+--- a/src/corelib/kernel/qpropertyprivate.h
++++ b/src/corelib/kernel/qpropertyprivate.h
+@@ -253,8 +253,15 @@ public:
+     // Is d_ptr pointing to QPropertyProxyBindingData (1) or to an actual binding/list of notifiers?
+     static inline constexpr quintptr DelayedNotificationBit = 0x2;
+ 
++#if defined(__CHERI_PURE_CAPABILITY__)
++    // AP50: Extract address component before bitwise test to avoid
++    // binary expression on two capability-typed operands.
++    bool hasBinding() const { return __builtin_cheri_address_get(d_ptr) & static_cast<ptraddr_t>(BindingBit); }
++    bool isNotificationDelayed() const { return __builtin_cheri_address_get(d_ptr) & static_cast<ptraddr_t>(DelayedNotificationBit); }
++#else
+     bool hasBinding() const { return d_ptr & BindingBit; }
+     bool isNotificationDelayed() const { return d_ptr & DelayedNotificationBit; }
++#endif
+ 
+     QUntypedPropertyBinding setBinding(const QUntypedPropertyBinding &newBinding,
+                                        QUntypedPropertyData *propertyDataPtr,
+@@ -264,8 +271,19 @@ public:
+     QPropertyBindingPrivate *binding() const
+     {
+         quintptr dd = d();
+-        if (dd & BindingBit)
++#if defined(__CHERI_PURE_CAPABILITY__)
++        if (__builtin_cheri_address_get(dd) & static_cast<ptraddr_t>(BindingBit)) {
++#else
++        if (dd & BindingBit) {
++#endif
++#if defined(__CHERI_PURE_CAPABILITY__)
++            // AP15: Clear the tag bit from the address component while preserving provenance
++            return reinterpret_cast<QPropertyBindingPrivate*>(
++                __builtin_cheri_address_set(dd, __builtin_cheri_address_get(dd) & ~static_cast<ptraddr_t>(BindingBit)));
++#else
+             return reinterpret_cast<QPropertyBindingPrivate*>(dd - BindingBit);
++#endif
++        }
+         return nullptr;
+ 
+     }
+@@ -310,7 +328,14 @@ private:
+     QPropertyProxyBindingData *proxyData() const
+     {
+         Q_ASSERT(isNotificationDelayed());
++#if defined(__CHERI_PURE_CAPABILITY__)
++        // AP15: Clear tag bits from address component while preserving provenance
++        return reinterpret_cast<QPropertyProxyBindingData *>(
++            __builtin_cheri_address_set(d_ptr,
++                __builtin_cheri_address_get(d_ptr) & ~(static_cast<ptraddr_t>(BindingBit)|static_cast<ptraddr_t>(DelayedNotificationBit))));
++#else
+         return reinterpret_cast<QPropertyProxyBindingData *>(d_ptr & ~(BindingBit|DelayedNotificationBit));
++#endif
+     }
+     void registerWithCurrentlyEvaluatingBinding_helper(BindingEvaluationState *currentBinding) const;
+     void removeBinding_helper();
+@@ -328,6 +353,12 @@ class QTagPreservingPointerToPointer
+ public:
+     constexpr QTagPreservingPointerToPointer() = default;
+ 
++    // AP58: QTaggedPointer keeps a single-capability layout on every ABI (the
++    // tag lives in the free low bits of the pointer/address), so a quintptr*
++    // aliases a slot holding a T*, a QTaggedPointer<T,Tag>, or the quintptr
++    // d_ptr tag-word of QPropertyBindingData uniformly -- exactly as upstream
++    // intends. On CHERI the mask operations run on the capability ADDRESS
++    // component (not an integer), preserving the capability tag and provenance.
+     QTagPreservingPointerToPointer(T **ptr)
+         : d(reinterpret_cast<quintptr*>(ptr))
+     {}
+@@ -351,12 +382,28 @@ public:
+ 
+     void setPointer(T *ptr)
+     {
++#if defined(__CHERI_PURE_CAPABILITY__)
++        // Install ptr into *d, carrying over the tag bits already present in the
++        // target slot's address. Address-component masking keeps the tag valid.
++        *d = __builtin_cheri_address_set(reinterpret_cast<quintptr>(ptr),
++                __builtin_cheri_address_get(reinterpret_cast<quintptr>(ptr))
++                    | (__builtin_cheri_address_get(*d)
++                        & static_cast<ptraddr_t>(QTaggedPointer<T, Tag>::tagMask())));
++#else
+         *d = reinterpret_cast<quintptr>(ptr) | (*d & QTaggedPointer<T, Tag>::tagMask());
++#endif
+     }
+ 
+     T *get() const
+     {
++#if defined(__CHERI_PURE_CAPABILITY__)
++        return reinterpret_cast<T*>(
++            __builtin_cheri_address_set(*d,
++                __builtin_cheri_address_get(*d)
++                    & static_cast<ptraddr_t>(QTaggedPointer<T, Tag>::pointerMask())));
++#else
+         return reinterpret_cast<T*>(*d & QTaggedPointer<T, Tag>::pointerMask());
++#endif
+     }
+ 
+     explicit operator bool() const
+diff --git a/src/corelib/kernel/qvariant.cpp b/src/corelib/kernel/qvariant.cpp
+index 098109d8..eec5e708 100644
+--- a/src/corelib/kernel/qvariant.cpp
++++ b/src/corelib/kernel/qvariant.cpp
+@@ -619,7 +619,11 @@ void *QVariant::prepareForEmplace(QMetaType type)
+     };
+     if (Private::canUseInternalSpace(type.iface())) { // (1)
+         clear();
++        #if defined(__CHERI_PURE_CAPABILITY__)
++        d.rawTypeInterface = type.iface();
++#else
+         d.packedType = quintptr(type.iface()) >> 2;
++#endif
+         return d.data.data;
+     } else if (d.is_shared && isDetached() && typeFits()) { // (2)
+         QtMetaTypePrivate::destruct(d.typeInterface(), d.data.shared->data());
+@@ -627,7 +631,11 @@ void *QVariant::prepareForEmplace(QMetaType type)
+         const auto ps = d.data.shared;
+         const auto align = type.alignOf();
+         ps->offset =  PrivateShared::computeOffset(ps, align);
++        #if defined(__CHERI_PURE_CAPABILITY__)
++        d.rawTypeInterface = type.iface();
++#else
+         d.packedType = quintptr(type.iface()) >> 2;
++#endif
+         return ps->data();
+     }
+     // (3)
+diff --git a/src/corelib/kernel/qvariant.h b/src/corelib/kernel/qvariant.h
+index 7c5ebaf0..1604c5fa 100644
+--- a/src/corelib/kernel/qvariant.h
++++ b/src/corelib/kernel/qvariant.h
+@@ -101,13 +101,22 @@ public:
+     {
+         static constexpr size_t MaxInternalSize = 3 * sizeof(void *);
+         template <size_t S> static constexpr bool FitsInInternalSize = S <= MaxInternalSize;
++        // On CHERI purecap, the data union already has pointer alignment (16 bytes)
++        // because it contains PrivateShared*. Use that as the alignment constraint
++        // instead of alignof(double), which is only 8 on CHERI.
++        static constexpr size_t MaxInternalAlignment =
++#ifdef __CHERI_PURE_CAPABILITY__
++                alignof(void *);  // 16 on CHERI — union has pointer member
++#else
++                alignof(double);  // 8 — want 8-byte alignment even on 32-bit
++#endif
+         template<typename T> static constexpr bool CanUseInternalSpace =
+-                (QTypeInfo<T>::isRelocatable && FitsInInternalSize<sizeof(T)> && alignof(T) <= alignof(double));
++                (QTypeInfo<T>::isRelocatable && FitsInInternalSize<sizeof(T)> && alignof(T) <= MaxInternalAlignment);
+         static constexpr bool canUseInternalSpace(const QtPrivate::QMetaTypeInterface *type)
+         {
+             Q_ASSERT(type);
+             return QMetaType::TypeFlags(type->flags) & QMetaType::RelocatableType &&
+-                   size_t(type->size) <= MaxInternalSize && size_t(type->alignment) <= alignof(double);
++                   size_t(type->size) <= MaxInternalSize && size_t(type->alignment) <= MaxInternalAlignment;
+         }
+ 
+         union
+@@ -116,11 +125,23 @@ public:
+             PrivateShared *shared;
+             double _forAlignment; // we want an 8byte alignment on 32bit systems as well
+         } data;
++#if defined(__CHERI_PURE_CAPABILITY__)
++        // AP01: On CHERI purecap, cannot pack a pointer into bitfields — doing so
++        // strips capability provenance. Store the type interface pointer directly.
++        bool is_shared = false;
++        bool is_null = true;
++        const QtPrivate::QMetaTypeInterface *rawTypeInterface = nullptr;
++#else
+         quintptr is_shared : 1;
+         quintptr is_null : 1;
+         quintptr packedType : sizeof(QMetaType) * 8 - 2;
++#endif
+ 
+-        constexpr Private() noexcept : is_shared(false), is_null(true), packedType(0) {}
++        constexpr Private() noexcept : is_shared(false), is_null(true)
++#if !defined(__CHERI_PURE_CAPABILITY__)
++            , packedType(0)
++#endif
++        {}
+         explicit Private(const QtPrivate::QMetaTypeInterface *iface) noexcept;
+         template <typename T>
+         explicit Private(std::in_place_t, T &&t);
+@@ -136,7 +157,11 @@ public:
+ 
+         inline const QtPrivate::QMetaTypeInterface *typeInterface() const
+         {
++#if defined(__CHERI_PURE_CAPABILITY__)
++            return rawTypeInterface;
++#else
+             return reinterpret_cast<const QtPrivate::QMetaTypeInterface *>(packedType << 2);
++#endif
+         }
+ 
+         inline QMetaType type() const
+diff --git a/src/corelib/kernel/qvariant_p.h b/src/corelib/kernel/qvariant_p.h
+index 6aecdae6..49929946 100644
+--- a/src/corelib/kernel/qvariant_p.h
++++ b/src/corelib/kernel/qvariant_p.h
+@@ -75,7 +75,12 @@ inline void QVariant::PrivateShared::free(PrivateShared *p)
+ }
+ 
+ inline QVariant::Private::Private(const QtPrivate::QMetaTypeInterface *iface) noexcept
+-    : is_shared(false), is_null(false), packedType(quintptr(iface) >> 2)
++    : is_shared(false), is_null(false)
++#if defined(__CHERI_PURE_CAPABILITY__)
++    , rawTypeInterface(iface)
++#else
++    , packedType(quintptr(iface) >> 2)
++#endif
+ {
+     Q_ASSERT((quintptr(iface) & 0x3) == 0);
+ }
+@@ -93,7 +98,11 @@ QVariant::Private::Private(std::in_place_t, TT &&t)
+ 
+     const QtPrivate::QMetaTypeInterface *iface = QtPrivate::qMetaTypeInterfaceForType<T>();
+     Q_ASSERT((quintptr(iface) & 0x3) == 0);
++#if defined(__CHERI_PURE_CAPABILITY__)
++    rawTypeInterface = iface;
++#else
+     packedType = quintptr(iface) >> 2;
++#endif
+ 
+     if constexpr (CanUseInternalSpace<T>) {
+         static_assert(isNothrowQVariantConstructible == isNothrowConstructible);
+diff --git a/src/corelib/serialization/qcborstreamreader.cpp b/src/corelib/serialization/qcborstreamreader.cpp
+index d3478031..ae71dfdc 100644
+--- a/src/corelib/serialization/qcborstreamreader.cpp
++++ b/src/corelib/serialization/qcborstreamreader.cpp
+@@ -683,7 +683,12 @@ static CborError qt_cbor_decoder_transfer_string(void *token, const void **userp
+         return CborErrorDataTooLarge;
+ 
+     // our string transfer is just saving the offset to the userptr
++#if defined(__CHERI_PURE_CAPABILITY__)
++    // AP01: Store integer offset via uintptr_t to preserve a valid (DDC-derived) capability.
++    *userptr = reinterpret_cast<void *>(static_cast<uintptr_t>(offset));
++#else
+     *userptr = reinterpret_cast<void *>(offset);
++#endif
+ 
+     qint64 avail = (self->device ? self->device->bytesAvailable() : self->buffer.size()) -
+             self->bufferStart;
+diff --git a/src/corelib/serialization/qcborvalue_p.h b/src/corelib/serialization/qcborvalue_p.h
+index ba2f461c..9af38793 100644
+--- a/src/corelib/serialization/qcborvalue_p.h
++++ b/src/corelib/serialization/qcborvalue_p.h
+@@ -69,7 +69,11 @@ struct Element
+     }
+ };
+ Q_DECLARE_OPERATORS_FOR_FLAGS(Element::ValueFlags)
++#if defined(__CHERI_PURE_CAPABILITY__)
++static_assert(sizeof(Element) == 32);  // pointer in union is 16 bytes on CHERI
++#else
+ static_assert(sizeof(Element) == 16);
++#endif
+ 
+ struct ByteData
+ {
+diff --git a/src/corelib/text/qlatin1stringview.h b/src/corelib/text/qlatin1stringview.h
+index 0e9e4fb3..f33ed859 100644
+--- a/src/corelib/text/qlatin1stringview.h
++++ b/src/corelib/text/qlatin1stringview.h
+@@ -46,6 +46,22 @@ public:
+         : QLatin1StringView{s.begin(), s.size()} {}
+     constexpr explicit QLatin1StringView(QByteArrayView s) noexcept
+         : QLatin1StringView(s.constData(), s.size()) {}
++#else
++#if defined(__CHERI_PURE_CAPABILITY__)
++    // AP12: on CHERI the member block above declares m_data before m_size (to
++    // 16-byte-align the pointer). The member-init order must follow declaration
++    // order or -Wreorder-ctor (a -Werror in some test TUs) fails. Same values,
++    // pointer-first init order.
++    constexpr QLatin1String() noexcept : m_data(nullptr), m_size(0) {}
++    Q_WEAK_OVERLOAD
++    constexpr QLatin1String(std::nullptr_t) noexcept : QLatin1String() {}
++    constexpr explicit QLatin1String(const char *s) noexcept
++        : m_data(s), m_size(s ? qsizetype(QtPrivate::lengthHelperPointer(s)) : 0) {}
++    constexpr QLatin1String(const char *f, const char *l)
++        : QLatin1String(f, qsizetype(l - f)) {}
++    constexpr QLatin1String(const char *s, qsizetype sz) noexcept : m_data(s), m_size(sz) {}
++    explicit QLatin1String(const QByteArray &s) noexcept : QLatin1String(s.begin(), s.size()) {}
++    constexpr explicit QLatin1String(QByteArrayView s) noexcept : m_data(s.data()), m_size(s.size()) {}
+ #else
+     constexpr QLatin1String() noexcept : m_size(0), m_data(nullptr) {}
+     Q_WEAK_OVERLOAD
+@@ -57,6 +73,7 @@ public:
+     constexpr QLatin1String(const char *s, qsizetype sz) noexcept : m_size(sz), m_data(s) {}
+     explicit QLatin1String(const QByteArray &s) noexcept : QLatin1String(s.begin(), s.size()) {}
+     constexpr explicit QLatin1String(QByteArrayView s) noexcept : m_size(s.size()), m_data(s.data()) {}
++#endif
+ #endif // !Q_L1S_VIEW_IS_PRIMARY
+ 
+     inline QString toString() const;
+@@ -366,7 +383,7 @@ private:
+     Q_CORE_EXPORT static int compare_helper(const QChar *data1, qsizetype length1,
+                                             QLatin1StringView s2,
+                                             Qt::CaseSensitivity cs = Qt::CaseSensitive) noexcept;
+-#if QT_VERSION >= QT_VERSION_CHECK(7, 0, 0) || defined(QT_BOOTSTRAPPED)
++#if QT_VERSION >= QT_VERSION_CHECK(7, 0, 0) || defined(QT_BOOTSTRAPPED) || defined(__CHERI_PURE_CAPABILITY__)
+     const char *m_data = nullptr;
+     qsizetype m_size = 0;
+ #else
+diff --git a/src/corelib/text/qstring.cpp b/src/corelib/text/qstring.cpp
+index e3fab1a2..b0701d2a 100644
+--- a/src/corelib/text/qstring.cpp
++++ b/src/corelib/text/qstring.cpp
+@@ -9145,7 +9145,7 @@ static ArgIndexToPlaceholderMap makeArgIndexToPlaceholderMap(const ParseResult &
+     return result;
+ }
+ 
+-static qsizetype resolveStringRefsAndReturnTotalSize(ParseResult &parts, const ArgIndexToPlaceholderMap &argIndexToPlaceholderMap, const QtPrivate::ArgBase *args[])
++static qsizetype resolveStringRefsAndReturnTotalSize(ParseResult &parts, const ArgIndexToPlaceholderMap &argIndexToPlaceholderMap, const QtPrivate::ArgBase *const *args)
+ {
+     using namespace QtPrivate;
+     qsizetype totalSize = 0;
+@@ -9153,7 +9153,18 @@ static qsizetype resolveStringRefsAndReturnTotalSize(ParseResult &parts, const A
+         if (part.number != -1) {
+             const auto it = std::find(argIndexToPlaceholderMap.begin(), argIndexToPlaceholderMap.end(), part.number);
+             if (it != argIndexToPlaceholderMap.end()) {
+-                const auto &arg = *args[it - argIndexToPlaceholderMap.begin()];
++                const ArgBase *argp = args[it - argIndexToPlaceholderMap.begin()];
++#if defined(__CHERI_PURE_CAPABILITY__)
++                // AP49: each argp points at a QStringViewArg/QLatin1StringArg/
++                // QAnyStringArg temporary whose capability-bearing `string`
++                // member forces 16-byte alignment on the object. The compiler
++                // sees only `const ArgBase *` (1-byte-assumed), so reading
++                // `.string` below emits an out-of-line tag-preserving memcpy
++                // (-Wcheri-inefficient). Assert the real object alignment.
++                argp = static_cast<const ArgBase *>(
++                    __builtin_assume_aligned(argp, alignof(void *)));
++#endif
++                const auto &arg = *argp;
+                 switch (arg.tag) {
+                 case ArgBase::L1:
+                     part.reset(static_cast<const QLatin1StringArg&>(arg).string);
+diff --git a/src/corelib/text/qstringview.h b/src/corelib/text/qstringview.h
+index 6d5edfc0..a4aeb7d7 100644
+--- a/src/corelib/text/qstringview.h
++++ b/src/corelib/text/qstringview.h
+@@ -128,7 +128,7 @@ public:
+ 
+     template <typename Char, if_compatible_char<Char> = true>
+     constexpr QStringView(const Char *str, qsizetype len)
+-#if QT_VERSION >= QT_VERSION_CHECK(7, 0, 0) || defined(QT_BOOTSTRAPPED)
++#if QT_VERSION >= QT_VERSION_CHECK(7, 0, 0) || defined(QT_BOOTSTRAPPED) || defined(__CHERI_PURE_CAPABILITY__)
+         : m_data(castHelper(str)),
+           m_size((Q_PRE(len >= 0), Q_PRE(str || !len), len))
+ #else
+@@ -481,7 +481,7 @@ public:
+         return QtPrivate::MaxAllocSize / sizeof(storage_type) - 1;
+     }
+ private:
+-#if QT_VERSION >= QT_VERSION_CHECK(7, 0, 0) || defined(QT_BOOTSTRAPPED)
++#if QT_VERSION >= QT_VERSION_CHECK(7, 0, 0) || defined(QT_BOOTSTRAPPED) || defined(__CHERI_PURE_CAPABILITY__)
+     const storage_type *m_data = nullptr;
+     qsizetype m_size = 0;
+ #else
+diff --git a/src/corelib/thread/qatomic_cxx11.h b/src/corelib/thread/qatomic_cxx11.h
+index ea25c7fe..8d77fb6b 100644
+--- a/src/corelib/thread/qatomic_cxx11.h
++++ b/src/corelib/thread/qatomic_cxx11.h
+@@ -181,6 +181,18 @@ template <> inline bool QAtomicTraits<8>::isLockFree()
+ #  endif
+ #endif
+ 
++#if defined(__CHERI_PURE_CAPABILITY__)
++// CHERI purecap: quintptr (unsigned __intcap) is 16 bytes. Morello hardware
++// provides LDXP/STXP for 128-bit capability-atomic load/store, and the
++// compiler supports std::atomic<unsigned __intcap>. QSemaphore and other
++// code use QBasicAtomicInteger<quintptr>, so we must declare size 16 supported.
++template<> struct QAtomicOpsSupport<16> { enum { IsSupported = 1 }; };
++#  define Q_ATOMIC_INT128_IS_SUPPORTED
++
++template <> inline bool QAtomicTraits<16>::isLockFree()
++{ return true; }
++#endif
++
+ template <typename X> struct QAtomicOps
+ {
+     typedef std::atomic<X> Type;
+diff --git a/src/corelib/thread/qatomicwait.cpp b/src/corelib/thread/qatomicwait.cpp
+index 5c2862c6..f95fe197 100644
+--- a/src/corelib/thread/qatomicwait.cpp
++++ b/src/corelib/thread/qatomicwait.cpp
+@@ -131,6 +131,12 @@ static bool isEqual(const void *address, const void *old, qsizetype size) noexce
+     case 2: return isEqual<quint16>(address, old);
+     case 4: return isEqual<quint32>(address, old);
+     case 8: return isEqual<quint64>(address, old);
++#if defined(__SIZEOF_INT128__)
++    // AP11: on CHERI purecap, sizeof(void*) == 16, so atomic_wait on a pointer
++    // (or any 16-byte unique-representation type) arrives here with size == 16.
++    // Compare the full 16-byte object representation.
++    case 16: return isEqual<quint128>(address, old);
++#endif
+     }
+     Q_UNREACHABLE_RETURN(false);
+ }
+diff --git a/src/corelib/thread/qbasicatomic.h b/src/corelib/thread/qbasicatomic.h
+index 49e686a9..e335236c 100644
+--- a/src/corelib/thread/qbasicatomic.h
++++ b/src/corelib/thread/qbasicatomic.h
+@@ -139,6 +139,30 @@ public:
+     T operator--(int) noexcept
+     { return fetchAndSubOrdered(1); }
+ 
++#if defined(__CHERI_PURE_CAPABILITY__)
++    // AP50: when T is a pointer-width integer (quintptr == unsigned __intcap),
++    // both operands of the combine below are capability-typed, so the compiler
++    // cannot decide which carries provenance (-Wcheri-provenance). This is an
++    // atomic *integer*, used for arithmetic, not as a provenance-bearing pointer,
++    // so compute the numeric result through the 64-bit address value and cast
++    // back. For non-capability T, _qt_atomic_combine_ is value-preserving.
++    static T _qt_atomic_combine_add(T a, T b) noexcept { return T((quint64)a + (quint64)b); }
++    static T _qt_atomic_combine_sub(T a, T b) noexcept { return T((quint64)a - (quint64)b); }
++    static T _qt_atomic_combine_and(T a, T b) noexcept { return T((quint64)a & (quint64)b); }
++    static T _qt_atomic_combine_or (T a, T b) noexcept { return T((quint64)a | (quint64)b); }
++    static T _qt_atomic_combine_xor(T a, T b) noexcept { return T((quint64)a ^ (quint64)b); }
++
++    T operator+=(T v) noexcept
++    { return _qt_atomic_combine_add(fetchAndAddOrdered(v), v); }
++    T operator-=(T v) noexcept
++    { return _qt_atomic_combine_sub(fetchAndSubOrdered(v), v); }
++    T operator&=(T v) noexcept
++    { return _qt_atomic_combine_and(fetchAndAndOrdered(v), v); }
++    T operator|=(T v) noexcept
++    { return _qt_atomic_combine_or(fetchAndOrOrdered(v), v); }
++    T operator^=(T v) noexcept
++    { return _qt_atomic_combine_xor(fetchAndXorOrdered(v), v); }
++#else
+     T operator+=(T v) noexcept
+     { return fetchAndAddOrdered(v) + v; }
+     T operator-=(T v) noexcept
+@@ -149,6 +173,7 @@ public:
+     { return fetchAndOrOrdered(v) | v; }
+     T operator^=(T v) noexcept
+     { return fetchAndXorOrdered(v) ^ v; }
++#endif
+ 
+ 
+     QBasicAtomicInteger() = default;
+diff --git a/src/corelib/thread/qfutex_linux_p.h b/src/corelib/thread/qfutex_linux_p.h
+index 3eb10195..c7dc43d4 100644
+--- a/src/corelib/thread/qfutex_linux_p.h
++++ b/src/corelib/thread/qfutex_linux_p.h
+@@ -20,10 +20,22 @@
+ #include <qdeadlinetimer.h>
+ #include <qtsan_impl.h>
+ 
++#if __has_include(<asm/unistd.h>)
+ #include <asm/unistd.h>
++#endif
+ #include <errno.h>
+ #include <limits.h>
++#if __has_include(<linux/futex.h>)
+ #include <linux/futex.h>
++#else
++// musl purecap sysroot lacks linux/futex.h — define the constants directly.
++#define FUTEX_WAIT            0
++#define FUTEX_WAKE            1
++#define FUTEX_WAKE_OP         5
++#define FUTEX_WAIT_BITSET     9
++#define FUTEX_PRIVATE_FLAG    128
++#define FUTEX_BITSET_MATCH_ANY 0xffffffff
++#endif
+ #include <sys/syscall.h>
+ #include <unistd.h>
+ 
+diff --git a/src/corelib/thread/qreadwritelock.cpp b/src/corelib/thread/qreadwritelock.cpp
+index 9ebf5def..961812e3 100644
+--- a/src/corelib/thread/qreadwritelock.cpp
++++ b/src/corelib/thread/qreadwritelock.cpp
+@@ -200,9 +200,16 @@ QBasicReadWriteLock::contendedTryLockForRead(QDeadlineTimer timeout, void *dd)
+             continue;
+         }
+ 
++#if defined(__CHERI_PURE_CAPABILITY__)
++        if ((__builtin_cheri_address_get(quintptr(d)) & static_cast<ptraddr_t>(StateMask)) == static_cast<ptraddr_t>(StateLockedForRead)) {
++            // locked for read, increase the counter
++            const auto val = reinterpret_cast<QReadWriteLockPrivate *>(
++                __builtin_cheri_address_set(quintptr(d), __builtin_cheri_address_get(quintptr(d)) + static_cast<ptraddr_t>(Counter)));
++#else
+         if ((quintptr(d) & StateMask) == StateLockedForRead) {
+             // locked for read, increase the counter
+             const auto val = reinterpret_cast<QReadWriteLockPrivate *>(quintptr(d) + Counter);
++#endif
+             Q_ASSERT_X(quintptr(val) > Counter, "QReadWriteLock::tryLockForRead()",
+                        "Overflow in lock counter");
+             if (!d_ptr.testAndSetAcquire(d, val, d))
+@@ -399,10 +406,18 @@ void QBasicReadWriteLock::contendedUnlock(void *dd)
+             return;
+         }
+ 
++#if defined(__CHERI_PURE_CAPABILITY__)
++        if ((__builtin_cheri_address_get(quintptr(d)) & static_cast<ptraddr_t>(StateMask)) == static_cast<ptraddr_t>(StateLockedForRead)) {
++            Q_ASSERT(__builtin_cheri_address_get(quintptr(d)) > static_cast<ptraddr_t>(Counter)); //otherwise that would be the fast case
++            // Just decrease the reader's count.
++            auto val = reinterpret_cast<QReadWriteLockPrivate *>(
++                __builtin_cheri_address_set(quintptr(d), __builtin_cheri_address_get(quintptr(d)) - static_cast<ptraddr_t>(1U<<4)));
++#else
+         if ((quintptr(d) & StateMask) == StateLockedForRead) {
+             Q_ASSERT(quintptr(d) > Counter); //otherwise that would be the fast case
+             // Just decrease the reader's count.
+             auto val = reinterpret_cast<QReadWriteLockPrivate *>(quintptr(d) - (1U<<4));
++#endif
+             if (!d_ptr.testAndSetOrdered(d, val, d))
+                 continue;
+             return;
+diff --git a/src/corelib/thread/qreadwritelock.h b/src/corelib/thread/qreadwritelock.h
+index 6720190b..0c1c0312 100644
+--- a/src/corelib/thread/qreadwritelock.h
++++ b/src/corelib/thread/qreadwritelock.h
+@@ -52,7 +52,7 @@ public:
+         QReadWriteLockPrivate *d = d_ptr.loadRelaxed();
+         quintptr u = quintptr(d);
+         Q_ASSERT_X(u, "QReadWriteLock::unlock()", "Cannot unlock an unlocked lock");
+-        if (u & StateLockedForRead)
++        if (quint64(u) & quint64(StateLockedForRead))
+             flags |= QtTsan::ReadLock;
+ #ifdef QT_BUILDING_UNDER_TSAN
+         else if (u > StateMask && isContendedLockForRead(d))
+@@ -83,7 +83,7 @@ protected:
+         if (d == nullptr) {
+             auto dummyValue = reinterpret_cast<QReadWriteLockPrivate *>(StateLockedForRead);
+             return d_ptr.testAndSetAcquire(nullptr, dummyValue, d);
+-        } else if (quintptr u = quintptr(d), v = u + Counter; u & StateLockedForRead) {
++        } else if (quintptr u = quintptr(d), v = u + quint64(Counter); quint64(u) & quint64(StateLockedForRead)) {
+             return d_ptr.testAndSetAcquire(d, reinterpret_cast<QReadWriteLockPrivate *>(v), d);
+         }
+         return false;
+diff --git a/src/corelib/thread/qsemaphore.cpp b/src/corelib/thread/qsemaphore.cpp
+index a308c441..7e1f41ed 100644
+--- a/src/corelib/thread/qsemaphore.cpp
++++ b/src/corelib/thread/qsemaphore.cpp
+@@ -365,8 +365,16 @@ void QSemaphore::release(int n)
+         quintptr prevValue = u.loadRelaxed();
+         quintptr newValue;
+         do { // loop just to ensure the operations are done atomically
++#if defined(__CHERI_PURE_CAPABILITY__)
++            // AP50: Use ptraddr_t for address arithmetic to avoid ambiguous provenance
++            ptraddr_t prevAddr = __builtin_cheri_address_get(prevValue);
++            ptraddr_t nnAddr = static_cast<ptraddr_t>(nn);
++            ptraddr_t mask = static_cast<ptraddr_t>(futexNeedsWakeAllBit) - 1;
++            newValue = __builtin_cheri_address_set(prevValue, (prevAddr + nnAddr) & mask);
++#else
+             newValue = prevValue + nn;
+             newValue &= (futexNeedsWakeAllBit - 1);
++#endif
+         } while (!u.testAndSetRelease(prevValue, newValue, prevValue));
+         if (futexNeedsWake(prevValue)) {
+ #ifdef FUTEX_OP
+diff --git a/src/corelib/thread/qthread_unix.cpp b/src/corelib/thread/qthread_unix.cpp
+index bc45cf5a..d866494d 100644
+--- a/src/corelib/thread/qthread_unix.cpp
++++ b/src/corelib/thread/qthread_unix.cpp
+@@ -843,9 +843,22 @@ void QThread::start(Priority priority)
+ #endif // QT_HAS_THREAD_PRIORITY_SCHEDULING
+ 
+ 
+-    if (d->stackSize > 0) {
++    decltype(d->stackSize) effectiveStackSize = d->stackSize;
++#if defined(__CHERI_PURE_CAPABILITY__)
++    // AP14/AP70: musl's default thread stack is ~128 KB. On purecap every saved
++    // register and every pointer in a C frame is 16 bytes, so recursive/deep code
++    // (e.g. the recursive JSON parser, which is validated to a nesting depth of
++    // 1024) needs roughly twice the stack it does on a 64-bit target and overflows
++    // the small musl default. When the caller has not requested an explicit size,
++    // raise the default to a value sized for the larger purecap frames. Scales with
++    // sizeof(void*) so the headroom tracks the capability width. This does not
++    // change QThread::stackSize() (it still reports the user's request, or 0).
++    if (effectiveStackSize == 0)
++        effectiveStackSize = 512u * 1024u * (sizeof(void *) / 8u);
++#endif
++    if (effectiveStackSize > 0) {
+ #if defined(_POSIX_THREAD_ATTR_STACKSIZE) && (_POSIX_THREAD_ATTR_STACKSIZE-0 > 0)
+-        int code = pthread_attr_setstacksize(&attr, d->stackSize);
++        int code = pthread_attr_setstacksize(&attr, effectiveStackSize);
+ #else
+         int code = ENOSYS; // stack size not supported, automatically fail
+ #endif // _POSIX_THREAD_ATTR_STACKSIZE
+diff --git a/src/corelib/time/qdatetime.cpp b/src/corelib/time/qdatetime.cpp
+index 3606c4bc..360fbc85 100644
+--- a/src/corelib/time/qdatetime.cpp
++++ b/src/corelib/time/qdatetime.cpp
+@@ -3461,7 +3461,16 @@ inline QDateTime::Data::Data(const QTimeZone &zone)
+ }
+ 
+ inline QDateTime::Data::Data(const Data &other) noexcept
++#if defined(__CHERI_PURE_CAPABILITY__)
++    // AP15: copy via the capability member `d`, NOT the integer `data` member. On CHERI
++    // the union is type-punned between a QDateTimePrivate* capability (big case) and an
++    // integer ShortData (short case); copying through `data` strips the capability tag of
++    // `d`, so a later d->ref.deref() in ~Data() faults with CHERITAG. Copying `d` directly
++    // preserves the tag when big, and carries the integer-encoded address bits when short.
++    : d(other.d)
++#else
+     : data(other.data)
++#endif
+ {
+     if (!isShort()) {
+         // check if we could shrink
+@@ -3478,12 +3487,21 @@ inline QDateTime::Data::Data(const Data &other) noexcept
+ }
+ 
+ inline QDateTime::Data::Data(Data &&other) noexcept
++#if defined(__CHERI_PURE_CAPABILITY__)
++    // AP15: move via the capability member `d` (see copy ctor) so the tag survives.
++    : d(other.d)
++#else
+     : data(other.data)
++#endif
+ {
+     // reset the other to a short state
+     Data dummy;
+     Q_ASSERT(dummy.isShort());
++#if defined(__CHERI_PURE_CAPABILITY__)
++    other.d = dummy.d;
++#else
+     other.data = dummy.data;
++#endif
+ }
+ 
+ inline QDateTime::Data &QDateTime::Data::operator=(const Data &other) noexcept
+@@ -4005,8 +4023,13 @@ QDateTime::Data QDateTimePrivate::create(QDate toDate, QTime toTime, const QTime
+ QDateTime::QDateTime() noexcept
+ {
+ #if QT_VERSION >= QT_VERSION_CHECK(7, 0, 0) || defined(QT_BOOTSTRAPPED) || QT_POINTER_SIZE == 8
++#  if !defined(__CHERI_PURE_CAPABILITY__)
++    // On CHERI purecap, Data contains a 16-byte pointer and ShortData is padded
++    // to match, so neither equals sizeof(qint64). The swap safety assert below
++    // is the one that matters.
+     static_assert(sizeof(ShortData) == sizeof(qint64));
+     static_assert(sizeof(Data) == sizeof(qint64));
++#  endif
+ #endif
+     static_assert(sizeof(ShortData) >= sizeof(void*), "oops, Data::swap() is broken!");
+ }
+diff --git a/src/corelib/time/qdatetime.h b/src/corelib/time/qdatetime.h
+index e279442f..05a2c7d1 100644
+--- a/src/corelib/time/qdatetime.h
++++ b/src/corelib/time/qdatetime.h
+@@ -327,15 +327,35 @@ class Q_CORE_EXPORT QDateTime
+ #  if Q_BYTE_ORDER == Q_BIG_ENDIAN
+         qint64 status : 8;
+ #  endif
++#  if defined(__CHERI_PURE_CAPABILITY__)
++        // Pad ShortData to match sizeof(void*) on CHERI so that Data::swap()
++        // (which swaps via the ShortData member) covers the full union including
++        // the QDateTimePrivate* pointer member (16 bytes on CHERI purecap).
++        char _cheri_pad[sizeof(void *) - sizeof(qint64)];
++#  endif
+ #else
+-#  if Q_BYTE_ORDER == Q_LITTLE_ENDIAN
++#  if defined(__CHERI_PURE_CAPABILITY__)
++        // CHERI purecap: quintptr/qintptr are capability types (unsigned __intcap /
++        // __intcap) which cannot be used as bit-fields. Use qint64 bit-fields
++        // (same as the Qt7 branch) plus padding to fill sizeof(void*) = 16.
++#    if Q_BYTE_ORDER == Q_LITTLE_ENDIAN
++        qint64 status : 8;
++#    endif
++        qint64 msecs : 56;
++#    if Q_BYTE_ORDER == Q_BIG_ENDIAN
++        qint64 status : 8;
++#    endif
++        char _cheri_pad[sizeof(void *) - sizeof(qint64)];
++#  else
++#    if Q_BYTE_ORDER == Q_LITTLE_ENDIAN
+         quintptr status : 8;
+-#  endif
++#    endif
+         // note: this is only 24 bits on 32-bit systems...
+         qintptr msecs : sizeof(void *) * 8 - 8;
+ 
+-#  if Q_BYTE_ORDER == Q_BIG_ENDIAN
++#    if Q_BYTE_ORDER == Q_BIG_ENDIAN
+         quintptr status : 8;
++#    endif
+ #  endif
+ #endif
+         friend constexpr bool operator==(ShortData lhs, ShortData rhs)
+@@ -357,7 +377,17 @@ class Q_CORE_EXPORT QDateTime
+         ~Data();
+ 
+         void swap(Data &other) noexcept
+-        { std::swap(data, other.data); }
++        {
++#if defined(__CHERI_PURE_CAPABILITY__)
++            // AP15: swap the capability member `d`, not the integer `data`. Swapping
++            // through `data` (an integer ShortData) strips the capability tag of a big
++            // `d`, so a later d->ref.deref() faults with CHERITAG. Swapping `d` preserves
++            // the tag when big and carries the integer address bits when short.
++            std::swap(d, other.d);
++#else
++            std::swap(data, other.data);
++#endif
++        }
+ 
+         bool isShort() const;
+         inline void invalidate();
+diff --git a/src/corelib/time/qtimezone.cpp b/src/corelib/time/qtimezone.cpp
+index 78c69437..b7a1e955 100644
+--- a/src/corelib/time/qtimezone.cpp
++++ b/src/corelib/time/qtimezone.cpp
+@@ -426,7 +426,13 @@ QTimeZone::QTimeZone() noexcept
+     // Assumed by (at least) Data::swap() and {copy,move} {assign,construct}:
+     static_assert(sizeof(ShortData) <= sizeof(Data::d));
+     // Needed for ShortData::offset to represent all valid offsets:
++#if defined(__CHERI_PURE_CAPABILITY__)
++    // On CHERI, the offset bitfield uses qint128 (not qintptr, which is a
++    // capability type and cannot be shift-folded as a constant expression).
++    static_assert(qint128(1) << (sizeof(void *) * 8 - 2) >= MaxUtcOffsetSecs);
++#else
+     static_assert(qintptr(1) << (sizeof(void *) * 8 - 2) >= MaxUtcOffsetSecs);
++#endif
+ }
+ 
+ #if QT_CONFIG(timezone)
+diff --git a/src/corelib/time/qtimezone.h b/src/corelib/time/qtimezone.h
+index cbc7e5e0..740bac86 100644
+--- a/src/corelib/time/qtimezone.h
++++ b/src/corelib/time/qtimezone.h
+@@ -27,13 +27,24 @@ class Q_CORE_EXPORT QTimeZone
+ {
+     struct ShortData
+     {
+-#if Q_BYTE_ORDER == Q_LITTLE_ENDIAN
++#if defined(__CHERI_PURE_CAPABILITY__)
++        // CHERI: capability types cannot be bit-fields. Use plain 128-bit integers
++        // to maintain the same union layout (16 bytes to match sizeof(void*)).
++#  if Q_BYTE_ORDER == Q_LITTLE_ENDIAN
++        quint128 mode : 2;
++#  endif
++        qint128 offset : sizeof(void *) * 8 - 2;
++#  if Q_BYTE_ORDER == Q_BIG_ENDIAN
++        quint128 mode : 2;
++#  endif
++#else
++#  if Q_BYTE_ORDER == Q_LITTLE_ENDIAN
+         quintptr mode : 2;
+-#endif
++#  endif
+         qintptr offset : sizeof(void *) * 8 - 2;
+-
+-#if Q_BYTE_ORDER == Q_BIG_ENDIAN
++#  if Q_BYTE_ORDER == Q_BIG_ENDIAN
+         quintptr mode : 2;
++#  endif
+ #endif
+ 
+         // mode is a cycled Qt::TimeSpec, (int(spec) + 1) % 4, so that zero
+diff --git a/src/corelib/tools/qalgorithms.h b/src/corelib/tools/qalgorithms.h
+index 4ed8b7aa..319056cf 100644
+--- a/src/corelib/tools/qalgorithms.h
++++ b/src/corelib/tools/qalgorithms.h
+@@ -59,6 +59,17 @@ Q_DECL_CONST_FUNCTION constexpr inline uint qPopulationCount(long unsigned int v
+     return q20::popcount(v);
+ }
+ 
++#if defined(__CHERI_PURE_CAPABILITY__)
++// AP57: on CHERI purecap quintptr is `unsigned __intcap` (a capability type),
++// matching neither the quint64 nor the `unsigned long` overload exactly, so a
++// qPopulationCount(quintptr) call is ambiguous. Provide the pointer-width
++// overload; popcount is a property of the 64-bit address value.
++Q_DECL_CONST_FUNCTION constexpr inline uint qPopulationCount(quintptr v) noexcept
++{
++    return q20::popcount(quint64(v));
++}
++#endif
++
+ constexpr inline uint qCountTrailingZeroBits(quint32 v) noexcept
+ {
+     return q20::countr_zero(v);
+@@ -84,6 +95,14 @@ constexpr inline uint qCountTrailingZeroBits(unsigned long v) noexcept
+     return q20::countr_zero(v);
+ }
+ 
++#if defined(__CHERI_PURE_CAPABILITY__)
++// AP57: pointer-width quintptr (unsigned __intcap) overload — see qPopulationCount above.
++constexpr inline uint qCountTrailingZeroBits(quintptr v) noexcept
++{
++    return q20::countr_zero(quint64(v));
++}
++#endif
++
+ constexpr inline uint qCountLeadingZeroBits(quint32 v) noexcept
+ {
+     return q20::countl_zero(v);
+@@ -109,6 +128,14 @@ constexpr inline uint qCountLeadingZeroBits(unsigned long v) noexcept
+     return q20::countl_zero(v);
+ }
+ 
++#if defined(__CHERI_PURE_CAPABILITY__)
++// AP57: pointer-width quintptr (unsigned __intcap) overload — see qPopulationCount above.
++constexpr inline uint qCountLeadingZeroBits(quintptr v) noexcept
++{
++    return q20::countl_zero(quint64(v));
++}
++#endif
++
+ template <typename InputIterator, typename Result, typename Separator = Result,
+           typename Projection = q20::identity>
+ Result qJoin(InputIterator first, InputIterator last, Result init, const Separator &separator = {},
+diff --git a/src/corelib/tools/qarraydata.h b/src/corelib/tools/qarraydata.h
+index 89e09669..11216b6e 100644
+--- a/src/corelib/tools/qarraydata.h
++++ b/src/corelib/tools/qarraydata.h
+@@ -169,8 +169,14 @@ struct QTypedArrayData
+     {
+         // Alignment is a power of two
+         Q_ASSERT(alignment >= qsizetype(alignof(QArrayData)) && !(alignment & (alignment - 1)));
++#if defined(__CHERI_PURE_CAPABILITY__)
++        // AP03: Use __builtin_align_up to preserve capability provenance
++        void *start = __builtin_align_up(reinterpret_cast<char *>(data) + sizeof(QArrayData),
++                                         static_cast<size_t>(alignment));
++#else
+         void *start =  reinterpret_cast<void *>(
+             (quintptr(data) + sizeof(QArrayData) + alignment - 1) & ~(alignment - 1));
++#endif
+         return static_cast<T *>(start);
+     }
+ 
+diff --git a/src/corelib/tools/qarraydataops.h b/src/corelib/tools/qarraydataops.h
+index 9fe1c656..1f997150 100644
+--- a/src/corelib/tools/qarraydataops.h
++++ b/src/corelib/tools/qarraydataops.h
+@@ -253,8 +253,18 @@ public:
+         Q_ASSERT(b <= e);
+         Q_ASSERT(b >= this->begin() && e <= this->end());
+ 
+-        while (b != e)
+-            ::memcpy(static_cast<void *>(b++), static_cast<const void *>(&t), sizeof(T));
++        while (b != e) {
++#if defined(__CHERI_PURE_CAPABILITY__)
++            // AP49: Preserve alignment info through void* cast so the compiler
++            // can inline the memcpy as a capability-width store when sizeof(T)==16.
++            ::memcpy(__builtin_assume_aligned(static_cast<void *>(b), alignof(T)),
++                     __builtin_assume_aligned(static_cast<const void *>(&t), alignof(T)),
++                     sizeof(T));
++#else
++            ::memcpy(static_cast<void *>(b), static_cast<const void *>(&t), sizeof(T));
++#endif
++            ++b;
++        }
+     }
+ 
+     void reallocate(qsizetype alloc, QArrayData::AllocationOption option)
+diff --git a/src/corelib/tools/qcontainertools_impl.h b/src/corelib/tools/qcontainertools_impl.h
+index cd73216d..7a701d66 100644
+--- a/src/corelib/tools/qcontainertools_impl.h
++++ b/src/corelib/tools/qcontainertools_impl.h
+@@ -101,12 +101,25 @@ QT_WARNING_POP
+ template <typename T>
+ void q_rotate(T *first, T *mid, T *last)
+ {
++#if defined(__CHERI_PURE_CAPABILITY__)
++    // AP05/AP41: On CHERI purecap the relocatable fast path below rotates the raw bytes
++    // (reinterpret_cast<uchar*> + std::rotate), which does a byte-wise swap. Byte-wise
++    // movement of a capability clears its tag, so rotating a container whose elements
++    // contain pointers (e.g. QVarLengthArray<void*>, or QMap/QList of pointer-holding
++    // types) produces tag-0 pointers that fault (CHERIBNDERR/CHERITAG) on the next use.
++    // Rotate at element (T) granularity instead: std::rotate on T* moves whole T objects
++    // with aligned loads/stores that preserve capability tags. This is correct for every
++    // relocatable T (it is at least move-constructible per q_uninitialized_relocate_n's
++    // own static_assert) and only marginally slower than the byte path.
++    std::rotate(first, mid, last);
++#else
+     if constexpr (QTypeInfo<T>::isRelocatable) {
+         const auto cast = [](T *p) { return reinterpret_cast<uchar*>(p); };
+         std::rotate(cast(first), cast(mid), cast(last));
+     } else {
+         std::rotate(first, mid, last);
+     }
++#endif
+ }
+ 
+ /*!
+diff --git a/src/corelib/tools/qhash.cpp b/src/corelib/tools/qhash.cpp
+index e04248e3..2f84332d 100644
+--- a/src/corelib/tools/qhash.cpp
++++ b/src/corelib/tools/qhash.cpp
+@@ -57,13 +57,18 @@ void qt_from_latin1(char16_t *dst, const char *str, size_t size) noexcept;  // q
+ 
+ // We assume that pointers and size_t have the same size. If that assumption should fail
+ // on a platform the code selecting the different methods below needs to be fixed.
++#if !defined(__CHERI_PURE_CAPABILITY__)
++// On CHERI purecap, sizeof(size_t)==8 but sizeof(void*)==16 — this is by design
++// (address space is 64-bit, capabilities carry metadata in the extra 8 bytes).
++// Hash functions operate on addresses/sizes (8-byte), not full capabilities.
+ static_assert(sizeof(size_t) == QT_POINTER_SIZE, "size_t and pointers have different size.");
++#endif
+ 
+ namespace {
+ struct HashSeedStorage
+ {
+     static constexpr int SeedCount = 2;
+-    QBasicAtomicInteger<quintptr> seeds[SeedCount] = { Q_BASIC_ATOMIC_INITIALIZER(0), Q_BASIC_ATOMIC_INITIALIZER(0) };
++    QBasicAtomicInteger<size_t> seeds[SeedCount] = { Q_BASIC_ATOMIC_INITIALIZER(0), Q_BASIC_ATOMIC_INITIALIZER(0) };
+ 
+ #if !QT_SUPPORTS_INIT_PRIORITY || defined(QT_BOOTSTRAPPED)
+     constexpr HashSeedStorage() = default;
+@@ -77,7 +82,7 @@ struct HashSeedStorage
+         AlreadyInitialized
+     };
+     struct StateResult {
+-        quintptr requestedSeed;
++        size_t requestedSeed;
+         State state;
+     };
+ 
+@@ -147,7 +152,7 @@ private:
+ 
+ inline HashSeedStorage::StateResult HashSeedStorage::state(int which)
+ {
+-    constexpr quintptr BadSeed = quintptr(Q_UINT64_C(0x5555'5555'5555'5555));
++    constexpr size_t BadSeed = size_t(Q_UINT64_C(0x5555'5555'5555'5555));
+     StateResult result = { BadSeed, AlreadyInitialized };
+ 
+ #if defined(QT_BOOTSTRAPPED)
+diff --git a/src/corelib/tools/qhashfunctions.h b/src/corelib/tools/qhashfunctions.h
+index 651f47e8..1aad4960 100644
+--- a/src/corelib/tools/qhashfunctions.h
++++ b/src/corelib/tools/qhashfunctions.h
+@@ -180,6 +180,13 @@ Q_DECL_CONST_FUNCTION constexpr inline size_t qHash(char32_t key, size_t seed =
+ Q_DECL_CONST_FUNCTION constexpr inline size_t qHash(char8_t key, size_t seed = 0) noexcept
+ { return QHashPrivate::hash(size_t(key), seed); }
+ #endif
++#if defined(__CHERI_PURE_CAPABILITY__)
++// CHERI: quintptr is unsigned __intcap (capability type). Hash the address component only.
++Q_DECL_CONST_FUNCTION inline size_t qHash(quintptr key, size_t seed = 0) noexcept
++{
++    return qHash(static_cast<quint64>(__builtin_cheri_address_get(key)), seed);
++}
++#endif
+ template <class T> inline size_t qHash(const T *key, size_t seed = 0) noexcept
+ {
+     return qHash(reinterpret_cast<quintptr>(key), seed);
+diff --git a/src/corelib/tools/qtaggedpointer.h b/src/corelib/tools/qtaggedpointer.h
+index 4a1d94cd..cda804c8 100644
+--- a/src/corelib/tools/qtaggedpointer.h
++++ b/src/corelib/tools/qtaggedpointer.h
+@@ -44,6 +44,31 @@ public:
+     static constexpr quintptr tagMask() { return QtPrivate::TagInfo<T>::alignment - 1; }
+     static constexpr quintptr pointerMask() { return ~tagMask(); }
+ 
++#if defined(__CHERI_PURE_CAPABILITY__)
++    // AP15/AP58: On CHERI purecap, keep the single-capability layout (one
++    // quintptr == one 128-bit capability) so this type stays bit-compatible
++    // with a plain T* and with the quintptr tag-word that QPropertyBindingData
++    // and QTagPreservingPointerToPointer alias it through. The tag is stored in
++    // the free low (alignment) bits of the capability's *address* component.
++    // Masking the ADDRESS via __builtin_cheri_address_{get,set} preserves the
++    // capability tag and provenance -- only integer bitmasking strips the tag.
++    Q_NODISCARD_CTOR constexpr QTaggedPointer() noexcept : d(0) {}
++    Q_NODISCARD_CTOR constexpr QTaggedPointer(std::nullptr_t) noexcept : QTaggedPointer() {}
++
++    Q_NODISCARD_CTOR explicit QTaggedPointer(T *pointer, Tag tag = Tag()) noexcept
++        : d(__builtin_cheri_address_set(reinterpret_cast<quintptr>(pointer),
++              __builtin_cheri_address_get(reinterpret_cast<quintptr>(pointer))
++                  | static_cast<ptraddr_t>(tag)))
++    {
++        static_assert(sizeof(Type*) == sizeof(QTaggedPointer));
++
++        Q_ASSERT_X((__builtin_cheri_address_get(reinterpret_cast<quintptr>(pointer)) & static_cast<ptraddr_t>(tagMask())) == 0,
++            "QTaggedPointer<T, Tag>", "Pointer is not aligned");
++        Q_ASSERT_X((static_cast<ptraddr_t>(tag) & static_cast<ptraddr_t>(pointerMask())) == 0,
++            "QTaggedPointer<T, Tag>::setTag",
++            "Tag is larger than allowed by number of available tag bits");
++    }
++#else
+     Q_NODISCARD_CTOR constexpr QTaggedPointer() noexcept : d(0) {}
+     Q_NODISCARD_CTOR constexpr QTaggedPointer(std::nullptr_t) noexcept : QTaggedPointer() {}
+ 
+@@ -56,6 +81,7 @@ public:
+         Q_ASSERT_X((static_cast<typename QtPrivate::TagInfo<T>::TagType>(tag) & pointerMask()) == 0,
+             "QTaggedPointer<T, Tag>::setTag", "Tag is larger than allowed by number of available tag bits");
+     }
++#endif
+ 
+     Type &operator*() const noexcept
+     {
+@@ -85,7 +111,14 @@ public:
+     QTaggedPointer &operator=(U *other) noexcept
+     {
+         T *otherT = other;
++#if defined(__CHERI_PURE_CAPABILITY__)
++        // Install the new pointer, carrying over the existing tag bits.
++        d = __builtin_cheri_address_set(reinterpret_cast<quintptr>(otherT),
++                __builtin_cheri_address_get(reinterpret_cast<quintptr>(otherT))
++                    | (__builtin_cheri_address_get(d) & static_cast<ptraddr_t>(tagMask())));
++#else
+         d = reinterpret_cast<quintptr>(otherT) | (d & tagMask());
++#endif
+         return *this;
+     }
+ 
+@@ -93,7 +126,13 @@ public:
+               std::enable_if_t<std::is_null_pointer_v<U>, bool> = false>
+     QTaggedPointer &operator=(U) noexcept
+     {
++#if defined(__CHERI_PURE_CAPABILITY__)
++        // Null pointer, but keep the tag bits (matches non-CHERI semantics).
++        d = __builtin_cheri_address_set(reinterpret_cast<quintptr>(static_cast<T *>(nullptr)),
++                __builtin_cheri_address_get(d) & static_cast<ptraddr_t>(tagMask()));
++#else
+         d = reinterpret_cast<quintptr>(static_cast<T *>(nullptr)) | (d & tagMask());
++#endif
+         return *this;
+     }
+ #endif
+@@ -106,21 +145,39 @@ public:
+     void setTag(Tag tag)
+     {
+         Q_ASSERT_X(
+-                (static_cast<quintptr>(tag) & pointerMask()) == 0,
++                (static_cast<ptraddr_t>(tag) & static_cast<ptraddr_t>(pointerMask())) == 0,
+                 "QTaggedPointer<T, Tag>::setTag",
+                 "Tag is larger than allowed by number of available tag bits");
+ 
++#if defined(__CHERI_PURE_CAPABILITY__)
++        // Replace only the tag bits in the address component; keep provenance/tag.
++        d = __builtin_cheri_address_set(d,
++                (__builtin_cheri_address_get(d) & static_cast<ptraddr_t>(pointerMask()))
++                    | static_cast<ptraddr_t>(tag));
++#else
+         d = (d & pointerMask()) | static_cast<quintptr>(tag);
++#endif
+     }
+ 
+     Tag tag() const noexcept
+     {
++#if defined(__CHERI_PURE_CAPABILITY__)
++        return TagType(typename QtPrivate::TagInfo<T>::TagType(__builtin_cheri_address_get(d) & static_cast<ptraddr_t>(tagMask())));
++#else
+         return TagType(typename QtPrivate::TagInfo<T>::TagType(d & tagMask()));
++#endif
+     }
+ 
+     T* data() const noexcept
+     {
++#if defined(__CHERI_PURE_CAPABILITY__)
++        // Clear the tag bits from the address component, preserving the capability.
++        return reinterpret_cast<T*>(
++            __builtin_cheri_address_set(d,
++                __builtin_cheri_address_get(d) & static_cast<ptraddr_t>(pointerMask())));
++#else
+         return reinterpret_cast<T*>(d & pointerMask());
++#endif
+     }
+ 
+     bool isNull() const noexcept
+@@ -174,7 +231,9 @@ public:
+     }
+ 
+ protected:
+-    quintptr d;
++    // Single-capability storage on every ABI. On CHERI the tag bits live in the
++    // free low bits of the capability's address; see the masking helpers above.
++    quintptr d = 0;
+ };
+ 
+ template <typename T, typename Tag>
+diff --git a/src/corelib/tools/qversionnumber.h b/src/corelib/tools/qversionnumber.h
+index a37a4734..c45ab47e 100644
+--- a/src/corelib/tools/qversionnumber.h
++++ b/src/corelib/tools/qversionnumber.h
+@@ -177,7 +177,17 @@ class QVersionNumber
+         {
+             Q_ASSERT(len <= InlineSegmentCount);
+             dummy = 1 + len * 2;
+-#if Q_BYTE_ORDER == Q_LITTLE_ENDIAN
++#if defined(__CHERI_PURE_CAPABILITY__)
++            // AP02: on CHERI purecap, quintptr is a 128-bit capability-width type
++            // (unsigned __intcap). Building the inline value by shifting into `dummy`
++            // produces wrong bytes once a shift reaches/crosses the 64-bit boundary
++            // (segment index >= 7), because __intcap shift arithmetic does not behave
++            // as a flat 128-bit integer. Write the byte representation directly, which
++            // is byte-exact and matches how at() reads it back.
++            setInlineSize(len);
++            for (qsizetype i = 0; i < len; ++i)
++                inline_segments[InlineSegmentStartIdx + i] = data[i] & 0xFF;
++#elif Q_BYTE_ORDER == Q_LITTLE_ENDIAN
+             for (qsizetype i = 0; i < len; ++i)
+                 dummy |= quintptr(data[i] & 0xFF) << (8 * (i + 1));
+ #elif Q_BYTE_ORDER == Q_BIG_ENDIAN
+diff --git a/src/gui/kernel/qwindow.cpp b/src/gui/kernel/qwindow.cpp
+index 84963f49..517b186e 100644
+--- a/src/gui/kernel/qwindow.cpp
++++ b/src/gui/kernel/qwindow.cpp
+@@ -3175,7 +3175,7 @@ QWindow *QWindow::fromWinId(WId id)
+ 
+     // Persist the winId in a private property so that we
+     // can recreate the window after being destroyed.
+-    window->setProperty(kForeignWindowId, id);
++    window->setProperty(kForeignWindowId, QVariant::fromValue(id));
+     window->create();
+ 
+     if (!window->handle()) {
+@@ -3366,7 +3366,7 @@ QDebug operator<<(QDebug debug, const QWindow *window)
+                 debug << ", safeAreaMargins=" << safeAreaMargins;
+             debug << ", devicePixelRatio=" << window->devicePixelRatio();
+             if (const QPlatformWindow *platformWindow = window->handle())
+-                debug << ", winId=0x" << Qt::hex << platformWindow->winId() << Qt::dec;
++                debug << ", winId=" << (const void *)platformWindow->winId();
+             if (const QScreen *screen = window->screen())
+                 debug << ", on " << screen->name();
+         }
+diff --git a/src/gui/painting/qpaintengine_raster.cpp b/src/gui/painting/qpaintengine_raster.cpp
+index f411b1e1..8f98ef21 100644
+--- a/src/gui/painting/qpaintengine_raster.cpp
++++ b/src/gui/painting/qpaintengine_raster.cpp
+@@ -3564,7 +3564,13 @@ int QT_MANGLE_NAMESPACE(q_gray_rendered_spans)(QT_FT_Raster raster);
+ 
+ static inline uchar *alignAddress(uchar *address, quintptr alignmentMask)
+ {
++#if defined(__CHERI_PURE_CAPABILITY__)
++    // AP03: Use __builtin_align_up to preserve capability provenance.
++    // alignmentMask is (alignment - 1), so alignment = alignmentMask + 1.
++    return static_cast<uchar *>(__builtin_align_up(address, alignmentMask + 1));
++#else
+     return (uchar *)(((quintptr)address + alignmentMask) & ~alignmentMask);
++#endif
+ }
+ 
+ void QRasterPaintEnginePrivate::rasterize(QT_FT_Outline *outline,
+diff --git a/src/gui/painting/qregion.cpp b/src/gui/painting/qregion.cpp
+index 750743f2..28cbe29c 100644
+--- a/src/gui/painting/qregion.cpp
++++ b/src/gui/painting/qregion.cpp
+@@ -1072,8 +1072,15 @@ struct QRegionPrivate {
+     int numRects;
+     int innerArea;
+     QList<QRect> rects;
++#if defined(__CHERI_PURE_CAPABILITY__)
++    // AP49: sizeof(QRect)==16 matches capability size; ensure alignment
++    // satisfies capability-width load/store to avoid -Wcheri-inefficient.
++    alignas(alignof(void *)) QRect extents;
++    alignas(alignof(void *)) QRect innerRect;
++#else
+     QRect extents;
+     QRect innerRect;
++#endif
+ 
+     constexpr QRegionPrivate() : numRects(0), innerArea(-1) {}
+     inline QRegionPrivate(const QRect &r)
+diff --git a/src/network/socket/qsocks5socketengine.cpp b/src/network/socket/qsocks5socketengine.cpp
+index ac108b6e..9b7d6f84 100644
+--- a/src/network/socket/qsocks5socketengine.cpp
++++ b/src/network/socket/qsocks5socketengine.cpp
+@@ -987,7 +987,7 @@ bool QSocks5SocketEngine::initialize(qintptr socketDescriptor, QAbstractSocket::
+ {
+     Q_D(QSocks5SocketEngine);
+ 
+-    QSOCKS5_Q_DEBUG << "initialize" << socketDescriptor;
++    QSOCKS5_Q_DEBUG << "initialize" << static_cast<qint64>(socketDescriptor);
+ 
+     // this is only valid for the other side of a bind, nothing else is supported
+ 
+@@ -1391,7 +1391,7 @@ qintptr QSocks5SocketEngine::accept()
+     qintptr sd = -1;
+     switch (d->socks5State) {
+     case QSocks5SocketEnginePrivate::BindSuccess:
+-        QSOCKS5_Q_DEBUG << "BindSuccess adding" << d->socketDescriptor << "to the bind store";
++        QSOCKS5_Q_DEBUG << "BindSuccess adding" << static_cast<qint64>(d->socketDescriptor) << "to the bind store";
+         d->data->controlSocket->disconnect();
+         d->data->controlSocket->setParent(nullptr);
+         d->bindData->localAddress = d->localAddress;
+@@ -1883,9 +1883,9 @@ QSocks5SocketEngineHandler::createSocketEngine(QAbstractSocket::SocketType socke
+ 
+ QAbstractSocketEngine *QSocks5SocketEngineHandler::createSocketEngine(qintptr socketDescriptor, QObject *parent)
+ {
+-    QSOCKS5_DEBUG << "createSocketEngine" << socketDescriptor;
++    QSOCKS5_DEBUG << "createSocketEngine" << static_cast<qint64>(socketDescriptor);
+     if (socks5BindStore()->contains(socketDescriptor)) {
+-        QSOCKS5_DEBUG << "bind store contains" << socketDescriptor;
++        QSOCKS5_DEBUG << "bind store contains" << static_cast<qint64>(socketDescriptor);
+         return new QSocks5SocketEngine(parent);
+     }
+     return nullptr;
+diff --git a/src/plugins/platforms/minimal/qminimalbackingstore.cpp b/src/plugins/platforms/minimal/qminimalbackingstore.cpp
+index 89db030b..5acddf53 100644
+--- a/src/plugins/platforms/minimal/qminimalbackingstore.cpp
++++ b/src/plugins/platforms/minimal/qminimalbackingstore.cpp
+@@ -18,7 +18,7 @@ QMinimalBackingStore::QMinimalBackingStore(QWindow *window)
+     , mDebug(QMinimalIntegration::instance()->options() & QMinimalIntegration::DebugBackingStore)
+ {
+     if (mDebug)
+-        qDebug() << "QMinimalBackingStore::QMinimalBackingStore:" << (quintptr)this;
++        qDebug() << "QMinimalBackingStore::QMinimalBackingStore:" << (const void *)this;
+ }
+ 
+ QMinimalBackingStore::~QMinimalBackingStore()
+diff --git a/src/testlib/qbenchmark_p.h b/src/testlib/qbenchmark_p.h
+index 902b092b..da91fc0c 100644
+--- a/src/testlib/qbenchmark_p.h
++++ b/src/testlib/qbenchmark_p.h
+@@ -19,7 +19,7 @@
+ 
+ #include <QtCore/qglobal.h>
+ 
+-#if defined(Q_OS_LINUX) && !defined(QT_LINUXBASE) && !defined(Q_OS_ANDROID)
++#if defined(Q_OS_LINUX) && !defined(QT_LINUXBASE) && !defined(Q_OS_ANDROID) && !defined(__CHERI_PURE_CAPABILITY__)
+ #define QTESTLIB_USE_PERF_EVENTS
+ #else
+ #undef QTESTLIB_USE_PERF_EVENTS
+diff --git a/src/testlib/qsignaldumper.cpp b/src/testlib/qsignaldumper.cpp
+index 9a6412ff..c642eaaa 100644
+--- a/src/testlib/qsignaldumper.cpp
++++ b/src/testlib/qsignaldumper.cpp
+@@ -64,7 +64,11 @@ static void qSignalDumperCallback(QObject *caller, int signal_index, void **argv
+     str += objname.toLocal8Bit();
+     if (!objname.isEmpty())
+         str += ' ';
+-    str += QByteArray::number(quintptr(caller), 16).rightJustified(8, '0');
++#if defined(__CHERI_PURE_CAPABILITY__)
++    str += QByteArray::number(quint64(__builtin_cheri_address_get(static_cast<const void *>(caller))), 16).rightJustified(8, '0');
++#else
++    str += QByteArray::number(quint64(quintptr(caller)), 16).rightJustified(8, '0');
++#endif
+ 
+     str += ") ";
+     str += member.name();
+@@ -82,7 +86,11 @@ static void qSignalDumperCallback(QObject *caller, int signal_index, void **argv
+                 str += '@';
+ 
+             quintptr addr = quintptr(*reinterpret_cast<void **>(argv[i + 1]));
+-            str.append(QByteArray::number(addr, 16).rightJustified(8, '0'));
++#if defined(__CHERI_PURE_CAPABILITY__)
++            str.append(QByteArray::number(quint64(__builtin_cheri_address_get(reinterpret_cast<const void *>(addr))), 16).rightJustified(8, '0'));
++#else
++            str.append(QByteArray::number(quint64(addr), 16).rightJustified(8, '0'));
++#endif
+         } else if (typeId != QMetaType::UnknownType) {
+             Q_ASSERT(typeId != QMetaType::Void); // void parameter => metaobject is corrupt
+             str.append(arg)
+@@ -122,7 +130,11 @@ static void qSignalDumperCallbackSlot(QObject *caller, int method_index, void **
+     str += objname.toLocal8Bit();
+     if (!objname.isEmpty())
+         str += ' ';
+-    str += QByteArray::number(quintptr(caller), 16).rightJustified(8, '0');
++#if defined(__CHERI_PURE_CAPABILITY__)
++    str += QByteArray::number(quint64(__builtin_cheri_address_get(static_cast<const void *>(caller))), 16).rightJustified(8, '0');
++#else
++    str += QByteArray::number(quint64(quintptr(caller)), 16).rightJustified(8, '0');
++#endif
+ 
+     str += ") ";
+     str += member.methodSignature();
+diff --git a/src/widgets/kernel/qwidget.cpp b/src/widgets/kernel/qwidget.cpp
+index 684b1d6c..e9ac9fa3 100644
+--- a/src/widgets/kernel/qwidget.cpp
++++ b/src/widgets/kernel/qwidget.cpp
+@@ -13471,7 +13471,7 @@ QDebug operator<<(QDebug debug, const QWidget *widget)
+             }
+             debug << ", devicePixelRatio=" << widget->devicePixelRatio();
+             if (const WId wid = widget->internalWinId())
+-                debug << ", winId=0x" << Qt::hex << wid << Qt::dec;
++                debug << ", winId=" << (const void *)wid;
+         }
+         debug << ')';
+     } else {
+diff --git a/src/widgets/widgets/qdockarealayout.cpp b/src/widgets/widgets/qdockarealayout.cpp
+index fb3930d2..8aad50f0 100644
+--- a/src/widgets/widgets/qdockarealayout.cpp
++++ b/src/widgets/widgets/qdockarealayout.cpp
+@@ -2261,7 +2261,7 @@ bool QDockAreaLayoutInfo::updateTabBar() const
+ #if QT_CONFIG(tooltip)
+             tabBar->setTabToolTip(tab_idx, title);
+ #endif
+-            tabBar->setTabData(tab_idx, id);
++            tabBar->setTabData(tab_idx, QVariant::fromValue(id));
+         } else if (qvariant_cast<quintptr>(tabBar->tabData(tab_idx)) != id) {
+             if (tab_idx + 1 < tabBar->count()
+                     && qvariant_cast<quintptr>(tabBar->tabData(tab_idx + 1)) == id)
+@@ -2271,7 +2271,7 @@ bool QDockAreaLayoutInfo::updateTabBar() const
+ #if QT_CONFIG(tooltip)
+                 tabBar->setTabToolTip(tab_idx, title);
+ #endif
+-                tabBar->setTabData(tab_idx, id);
++                tabBar->setTabData(tab_idx, QVariant::fromValue(id));
+             }
+         }
+ 
+diff --git a/src/widgets/widgets/qmainwindowlayout.cpp b/src/widgets/widgets/qmainwindowlayout.cpp
+index da216294..68bbe0ed 100644
+--- a/src/widgets/widgets/qmainwindowlayout.cpp
++++ b/src/widgets/widgets/qmainwindowlayout.cpp
+@@ -3316,7 +3316,7 @@ Qt::DropAction QMainWindowLayout::performPlatformWidgetDrag(QLayoutItem *widgetI
+         return data;
+     };
+     mimeData->setData("application/x-qt-mainwindowdrag-window"_L1,
+-                      serialize(reinterpret_cast<qintptr>(window)));
++                      serialize(static_cast<qint64>(reinterpret_cast<qintptr>(window))));
+     mimeData->setData("application/x-qt-mainwindowdrag-position"_L1, serialize(pressPosition));
+     drag.setMimeData(mimeData);
+ 

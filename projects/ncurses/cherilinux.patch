@@ -1,0 +1,39 @@
+diff --git a/ncurses/tinfo/comp_parse.c b/ncurses/tinfo/comp_parse.c
+index 53bdf8b0..0bbb8e87 100644
+--- a/ncurses/tinfo/comp_parse.c
++++ b/ncurses/tinfo/comp_parse.c
+@@ -223,9 +223,9 @@ _nc_read_entry_source(FILE *fp, char *buf,
+ 
+     DEBUG(2,
+ 	  (T_CALLED("_nc_read_entry_source("
+-		    "file=%p, buf=%p, literal=%d, silent=%d, hook=%#"
+-		    PRIxPTR ")"),
+-	   (void *) fp, buf, literal, silent, (intptr_t) hook));
++		    "file=%p, buf=%p, literal=%d, silent=%d, hook=%p"
++		    ")"),
++	   (void *) fp, buf, literal, silent, (void *) hook));
+ 
+     if (silent)
+ 	_nc_suppress_warnings = TRUE;	/* shut the lexer up, too */
+diff --git a/test/ncurses.c b/test/ncurses.c
+index fed8b9be..2533f739 100644
+--- a/test/ncurses.c
++++ b/test/ncurses.c
+@@ -6432,7 +6432,7 @@ edit_secure(FIELD *me, int c)
+ 	if (temp != 0) {
+ 	    size_t len;
+ 	    _nc_STRNCPY(temp, source ? source : "", have + 1);
+-	    len = (size_t) (char *) field_userptr(me);
++	    len = (size_t) (uintptr_t) field_userptr(me);
+ 	    if (c <= KEY_MAX) {
+ 		if (isgraph(c) && (len + 1) < sizeof(temp)) {
+ 		    temp[len++] = (char) c;
+@@ -6476,7 +6476,7 @@ edit_secure(FIELD *me, int c)
+ 		    break;
+ 		}
+ 	    }
+-	    set_field_userptr(me, (void *) len);
++	    set_field_userptr(me, (void *) (uintptr_t) len);
+ 	    free(temp);
+ 	}
+     }

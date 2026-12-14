@@ -1,0 +1,9 @@
+# Upstream redis source copied in by build.sh — never committed (no-upstream-source rule).
+rax.c
+rax.h
+# Build artifacts.
+bench_purecap
+bench_native
+allocchurn_purecap
+*.o
+core

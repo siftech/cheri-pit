@@ -1,0 +1,130 @@
+#
+# Copyright (c) 2026 Smart Information Flow Technologies, LLC
+# SPDX-License-Identifier: MIT
+# 
+# This material is based upon work supported by DARPA and NIWC PAC under Contract
+# No. N66001-25-C-4001.
+#
+# Disclaimer: Any opinions, findings and conclusions or recommendations expressed in
+# this material are those of the author(s) and do not necessarily reflect the views of
+# DARPA and NIWC PAC.
+#
+# DISTRIBUTION STATEMENT A. Approved for public release. Distribution is unlimited.
+#
+
+name: lint
+
+# Cheap, hardware-free checks that run on every push and PR.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python deps
+        run: pip install pyyaml jsonschema
+
+      - name: Validate project.yaml entries + anti-pattern cross-references
+        run: python3 scripts/ci/validate_projects.py
+
+      - name: Check anti-pattern table integrity (no dups/gaps, table == chapters)
+        run: python3 scripts/ci/check_ap_table.py
+
+      - name: Check rules parity (.agent/rules == plugin rules)
+        run: bash scripts/ci/check_rules_parity.sh
+
+      - name: Check rules are symlinks (.agent/rules -> plugin rules)
+        run: bash scripts/ci/check_rules_symlinks.sh
+
+      - name: Validate JSON config
+        run: |
+          for j in .plugin/marketplace.json .agent/settings.json \
+                   plugins/cheri-pit/.plugin/plugin.json \
+                   projects/schema/project.schema.json; do
+            python3 -c "import json,sys; json.load(open('$j')); print('OK: $j')"
+          done
+
+      - name: Check plugin and marketplace versions agree
+        run: python3 scripts/ci/check_versions.py
+
+      - name: Unit tests
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Validate SKILL.md frontmatter parses
+        run: |
+          # All 13 plugin hooks register in this YAML block. A single typo silently disables the
+          # entire enforcement layer with no other signal anywhere in CI or at runtime.
+          python3 - <<'PY'
+          import sys, yaml
+          p = "plugins/cheri-pit/skills/cheri-pit/SKILL.md"
+          text = open(p, encoding="utf-8").read()
+          if not text.startswith("---"):
+              sys.exit(f"{p}: no YAML frontmatter block")
+          fm = text.split("---", 2)[1]
+          meta = yaml.safe_load(fm)
+          if not isinstance(meta, dict):
+              sys.exit(f"{p}: frontmatter is not a mapping")
+          for key in ("name", "description"):
+              if key not in meta:
+                  sys.exit(f"{p}: frontmatter missing required key '{key}'")
+          hooks = meta.get("hooks") or {}
+          n = sum(len(h.get("hooks", [])) for evt in hooks.values() for h in evt)
+          print(f"OK: {p} frontmatter parses; {n} hook(s) registered across {len(hooks)} event(s)")
+          if n == 0:
+              sys.exit(f"{p}: no hooks registered — the enforcement layer would be inert")
+          PY
+
+      - name: Verify every referenced hook script exists
+        run: |
+          # Catches a hook renamed or moved without updating its registration.
+          python3 - <<'PY'
+          import os, re, sys, yaml
+          p = "plugins/cheri-pit/skills/cheri-pit/SKILL.md"
+          meta = yaml.safe_load(open(p, encoding="utf-8").read().split("---", 2)[1])
+          root = "plugins/cheri-pit"
+          missing = []
+          for evt in (meta.get("hooks") or {}).values():
+              for matcher in evt:
+                  for h in matcher.get("hooks", []):
+                      cmd = h.get("command", "")
+                      m = re.search(r'\$\{CLAUDE_PLUGIN_ROOT\}(/[^"\s\\]+)', cmd)
+                      if m and not os.path.isfile(root + m.group(1)):
+                          missing.append(m.group(1))
+          if missing:
+              sys.exit("referenced hook script(s) not found: " + ", ".join(missing))
+          print("OK: all referenced hook scripts exist")
+          PY
+
+      - name: shellcheck
+        run: |
+          sudo apt-get update && sudo apt-get install -y shellcheck
+          # Same scope as the GitLab shellcheck job: hooks and scripts. Per-port build/test scripts
+          # under projects/ are excluded because they feed recipe_hash; editing one on a ported
+          # port invalidates its validation until it is re-validated on Morello hardware.
+          find infra plugins scripts -name '*.sh' -print0 | xargs -0 shellcheck -S warning
+
+      - name: markdownlint
+        uses: DavidAnson/markdownlint-cli2-action@v16
+        with:
+          globs: |
+            guide/src/**/*.md
+            README.md
+            plugins/**/*.md
+            .agent/rules/**/*.md
+
+      - name: mdBook build (catch broken guide)
+        run: |
+          mkdir -p "$HOME/.local/bin"
+          curl -fsSL https://github.com/rust-lang/mdBook/releases/download/v0.4.52/mdbook-v0.4.52-x86_64-unknown-linux-gnu.tar.gz \
+            | tar -xz -C "$HOME/.local/bin"
+          "$HOME/.local/bin/mdbook" build guide

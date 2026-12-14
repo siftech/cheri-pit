@@ -1,0 +1,60 @@
+#
+# Copyright (c) 2026 Smart Information Flow Technologies, LLC
+# SPDX-License-Identifier: MIT
+#
+# This material is based upon work supported by DARPA and NIWC PAC under Contract
+# No. N66001-25-C-4001.
+#
+# Disclaimer: Any opinions, findings and conclusions or recommendations expressed in
+# this material are those of the author(s) and do not necessarily reflect the views of
+# DARPA and NIWC PAC.
+#
+# DISTRIBUTION STATEMENT A. Approved for public release. Distribution is unlimited.
+#
+
+name: libxml2
+homepage: https://gitlab.gnome.org/GNOME/libxml2
+
+upstream:
+  repo: https://github.com/GNOME/libxml2.git
+  ref: "c94eb0210183b9d7cb43f8e7fddc6be55843ef49"
+  version: "2.15.3"
+
+language: c
+license: MIT
+
+difficulty: medium
+status: ported
+kind: application
+cross_compile: false
+
+deps: [zlib]
+
+anti_patterns: [AP84, AP54]
+
+ported_with: cheri-pit@0.1.0
+maintainer: SIFT
+
+# Provenance — from skills/cheri-pit/provenance.sh libxml2 (no model id was recorded this run).
+model_versions: [unknown]
+
+# Generated deterministically by the finalizer from git diff --numstat and verify-test.sh output.
+metrics:
+  files_changed: 1
+  insertions: 17
+  deletions: 1
+  tests_passing: 7632
+  tests_total: 7632
+  cheri_faults: 0
+
+# Full working port: shared lib + zlib + threads + TLS + modules, run through the complete
+# 11-binary test suite PLUS the vendored W3C XML Conformance Suite (runxmlconf, ~2273 cases),
+# all under an strace CHERI-fault gate. That is far larger than the prior hollow port's
+# `xmllint --version` gate (which fit in 15m), so the test limit is raised with margin.
+test_timeout: 45m
+validation:
+  verdict: success
+  recipe_hash: 7a27085d9dbb9a5bcde585c91c35f07e1b8cfb1b950b3c023dd45fcbca2586cd
+  validated_at: '2026-11-13T15:16:28+00:00'
+  base_image_digest: sha256:1c8050b608c5504796dc6cd2391a9667dfdb8b0940489f19ee0aefb927037369
+  runner: gitlab-ci:job/111524

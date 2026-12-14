@@ -1,0 +1,23 @@
+{
+  "description": "Advisory hooks for cheri-pit's own sub-agents. Plugin hooks are global and fire inside sub-agents; SKILL.md-scoped hooks do not. Each script exits 0 unless agent_type is cheri-pit:*, so these are inert in every other session.",
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          { "type": "command", "command": "bash \"${CLAUDE_PLUGIN_ROOT}/hooks/crash-guidance.sh\" --scope subagent" },
+          { "type": "command", "command": "bash \"${CLAUDE_PLUGIN_ROOT}/hooks/large-output-warning.sh\" --scope subagent" },
+          { "type": "command", "command": "bash \"${CLAUDE_PLUGIN_ROOT}/hooks/build-warning-guidance.sh\" --scope subagent" },
+          { "type": "command", "command": "bash \"${CLAUDE_PLUGIN_ROOT}/hooks/verify-elf-on-build.sh\" --scope subagent" },
+          { "type": "command", "command": "bash \"${CLAUDE_PLUGIN_ROOT}/hooks/validate-port-artifact.sh\" --scope subagent" }
+        ]
+      },
+      {
+        "matcher": "Write|Edit",
+        "hooks": [
+          { "type": "command", "command": "bash \"${CLAUDE_PLUGIN_ROOT}/hooks/validate-port-artifact.sh\" --scope subagent" }
+        ]
+      }
+    ]
+  }
+}

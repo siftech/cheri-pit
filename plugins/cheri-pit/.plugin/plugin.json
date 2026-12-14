@@ -1,0 +1,13 @@
+{
+  "name": "cheri-pit",
+  "version": "1.0.0",
+  "description": "Port C/C++ projects to CHERI purecap on ARM Morello / CHERI Linux. A supervisor + sub-agent workflow that explores a project, fixes compile-time and runtime capability-safety issues, validates the result, and emits a reproducible port recipe.",
+  "author": {
+    "name": "Noam Benkler",
+    "url": "https://github.com/benklern-sift"
+  },
+  "homepage": "https://github.com/siftech/cheri-pit",
+  "repository": "https://github.com/siftech/cheri-pit",
+  "license": "MIT",
+  "keywords": ["cheri", "morello", "purecap", "porting", "c", "c++", "capability-safety"]
+}

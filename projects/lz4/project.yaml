@@ -1,0 +1,35 @@
+name: lz4
+homepage: https://lz4.org
+upstream:
+  repo: https://github.com/lz4/lz4.git
+  ref: "ebb370ca83af193212df4dcbadcc5d87bc0de2f0"
+  version: "1.10.0"
+language: c
+license: BSD-2-Clause
+difficulty: medium
+status: ported
+kind: application
+cross_compile: false
+deps: []
+anti_patterns:
+- AP11
+- AP21
+- AP22
+ported_with: cheri-pit@0.1.0
+maintainer: SIFT
+metrics:
+  files_changed: 3
+  insertions: 76
+  deletions: 23
+  tests_passing: 22
+  tests_total: 22
+  cheri_faults: 0
+validation:
+  verdict: success
+  recipe_hash: 14712f9daac3648edb9872d593e223b32597f65815bfa8ed154b81f9510a000d
+  validated_at: '2026-10-07T20:24:21+00:00'
+  base_image_digest: sha256:9ce6572487f3a60269bcbbe7079c69e35ecff42689575ccf06a2a9332c6a9f20
+  runner: gitlab-ci:job/105804
+
+# Test time limit: measured 4.7 min on Morello LLVM 1.9 in CI (Oct 2026), ~3x margin, min 15m.
+test_timeout: 20m

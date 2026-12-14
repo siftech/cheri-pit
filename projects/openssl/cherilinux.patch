@@ -1,0 +1,349 @@
+diff --git a/crypto/asn1/tasn_prn.c b/crypto/asn1/tasn_prn.c
+index 080b5623e4..acffb7f28d 100644
+--- a/crypto/asn1/tasn_prn.c
++++ b/crypto/asn1/tasn_prn.c
+@@ -149,16 +149,46 @@ static int asn1_item_print_ctx(BIO *out, const ASN1_VALUE **fld, int indent,
+                                                            : (ASN1_aux_const_cb *)aux->asn1_cb; /* backward compatibility */
+     }
+ 
+-    if (((it->itype != ASN1_ITYPE_PRIMITIVE)
+-            || (it->utype != V_ASN1_BOOLEAN))
+-        && *fld == NULL) {
+-        if (pctx->flags & ASN1_PCTX_FLAGS_SHOW_ABSENT) {
+-            if (!nohdr && !asn1_print_fsname(out, indent, fname, sname, pctx))
+-                return 0;
+-            if (BIO_puts(out, "<ABSENT>\n") <= 0)
+-                return 0;
++    /*
++     * CHERI purecap fix (AP52, refined).  The "*fld == NULL" test below is a
++     * capability-sized (16-byte) load of the field slot.  For inline-value
++     * primitives it traps with SIGBUS BUS_ADRALN, because the slot holds an
++     * 8-byte inline value (not a pointer) at an 8-byte-aligned address:
++     *   - BOOLEAN (it->utype == V_ASN1_BOOLEAN), read inline below; and
++     *   - LONG / ZLONG, whose it->funcs store a 'long' directly and provide a
++     *     prim_print callback (asn1_primitive_print returns through it WITHOUT
++     *     dereferencing *fld as a pointer).
++     * For exactly those items the NULL check is both unsafe AND unnecessary, so
++     * skip it.  Every OTHER primitive is pointer-typed (strings, INTEGER,
++     * OBJECT, ...): an absent OPTIONAL one has *fld == NULL and WOULD be
++     * dereferenced in asn1_primitive_print (CHERITAG fault at 0x0, as when
++     * printing a CAdES signature with an absent optional primitive), so it MUST
++     * keep the check.  (The original baseline skipped the check for ALL
++     * primitives, which is what crashed.)  Non-CHERI behavior is unchanged:
++     * only BOOLEAN skips the check, exactly as upstream.
++     */
++    {
++        int do_null_check;
++#ifdef __CHERI_PURE_CAPABILITY__
++        const ASN1_PRIMITIVE_FUNCS *prim_pf =
++            (it->itype == ASN1_ITYPE_PRIMITIVE) ? it->funcs : NULL;
++
++        do_null_check = !((it->itype == ASN1_ITYPE_PRIMITIVE)
++            && (it->utype == V_ASN1_BOOLEAN
++                || (prim_pf != NULL && prim_pf->prim_print != NULL)));
++#else
++        do_null_check = ((it->itype != ASN1_ITYPE_PRIMITIVE)
++            || (it->utype != V_ASN1_BOOLEAN));
++#endif
++        if (do_null_check && *fld == NULL) {
++            if (pctx->flags & ASN1_PCTX_FLAGS_SHOW_ABSENT) {
++                if (!nohdr && !asn1_print_fsname(out, indent, fname, sname, pctx))
++                    return 0;
++                if (BIO_puts(out, "<ABSENT>\n") <= 0)
++                    return 0;
++            }
++            return 1;
+         }
+-        return 1;
+     }
+ 
+     switch (it->itype) {
+diff --git a/crypto/hashtable/hashtable.c b/crypto/hashtable/hashtable.c
+index f4a8810fe9..c460c485ce 100644
+--- a/crypto/hashtable/hashtable.c
++++ b/crypto/hashtable/hashtable.c
+@@ -98,8 +98,22 @@
+ 
+ /*
+  * For now assume cache line size is 64 bytes
++ *
++ * CHERI purecap: a neighborhood entry embeds a 16-byte capability, so
++ * sizeof(struct ht_neighborhood_entry_st) is 32 bytes (vs 16 on non-CHERI).
++ * With a 64-byte line that would make NEIGHBORHOOD_LEN == 2 instead of 4,
++ * silently HALVING the capacity of a lockless (non-growing) table for a given
++ * preset size -- the lockless stress test presets 625000 neighborhoods and
++ * inserts 2.5M elements, which overflows at exactly 2^21 slots. Size the
++ * neighborhood to two cache lines under purecap so NEIGHBORHOOD_LEN stays 4 and
++ * the capacity-per-preset invariant matches non-CHERI (AP59). (A neighborhood
++ * then spans two cache lines; correctness over a minor locality cost.)
+  */
++#ifdef __CHERI_PURE_CAPABILITY__
++#define CACHE_LINE_BYTES 128
++#else
+ #define CACHE_LINE_BYTES 64
++#endif
+ #define CACHE_LINE_ALIGNMENT CACHE_LINE_BYTES
+ 
+ #define NEIGHBORHOOD_LEN (CACHE_LINE_BYTES / sizeof(struct ht_neighborhood_entry_st))
+diff --git a/crypto/mem_sec.c b/crypto/mem_sec.c
+index 252c42807e..68d67b8769 100644
+--- a/crypto/mem_sec.c
++++ b/crypto/mem_sec.c
+@@ -57,7 +57,14 @@ BOOL
+ #if defined(OPENSSL_SYS_LINUX)
+ #include <sys/syscall.h>
+ #if defined(SYS_mlock2)
++#if defined(__CHERI_PURE_CAPABILITY__)
++/* musl purecap sysroot lacks linux/mman.h; define MLOCK_ONFAULT directly */
++# if !defined(MLOCK_ONFAULT)
++#  define MLOCK_ONFAULT 1
++# endif
++#else
+ #include <linux/mman.h>
++#endif
+ #include <errno.h>
+ #endif
+ #include <sys/param.h>
+diff --git a/engines/e_afalg.c b/engines/e_afalg.c
+index 366a534c91..db46f2f694 100644
+--- a/engines/e_afalg.c
++++ b/engines/e_afalg.c
+@@ -290,7 +290,19 @@ static int afalg_fin_cipher_aio(afalg_aio *aio, int sfd, unsigned char *buf,
+      * The pointer has to be converted to unsigned value first to avoid
+      * sign extension on cast to 64 bit value in 32-bit builds
+      */
++    /*
++     * CHERI purecap (AP78/AP15): aio_buf is a kernel AIO __u64 that only ever
++     * carries a raw address. Pass the address explicitly so provenance stays on
++     * the OpenSSL side — the live 'buf' capability is untouched and is what the
++     * completion side dereferences; only the 64-bit address crosses to the
++     * kernel struct. (Build/load-verified; this kernel has no AF_ALG, so the
++     * io_submit path is not runtime-exercised here.)
++     */
++#ifdef __CHERI_PURE_CAPABILITY__
++    cb->aio_buf = (size_t)__builtin_cheri_address_get((const void *)buf);
++#else
+     cb->aio_buf = (size_t)buf;
++#endif
+     cb->aio_offset = 0;
+     cb->aio_data = 0;
+     cb->aio_nbytes = len;
+diff --git a/ssl/quic/quic_lcidm.c b/ssl/quic/quic_lcidm.c
+index 89ee95055d..ff4d154522 100644
+--- a/ssl/quic/quic_lcidm.c
++++ b/ssl/quic/quic_lcidm.c
+@@ -100,7 +100,16 @@ static int lcid_comp(const QUIC_LCID *a, const QUIC_LCID *b)
+ 
+ static unsigned long lcidm_conn_hash(const QUIC_LCIDM_CONN *conn)
+ {
++    /*
++     * CHERI purecap: key the LHASH on the raw 64-bit address, not on a
++     * (unsigned long)-truncated capability (see quic_srtm.c for rationale).
++     * Hash key only — no pointer is rebuilt from this value.
++     */
++#ifdef __CHERI_PURE_CAPABILITY__
++    return (unsigned long)__builtin_cheri_address_get((const void *)conn->opaque);
++#else
+     return (unsigned long)(uintptr_t)conn->opaque;
++#endif
+ }
+ 
+ static int lcidm_conn_comp(const QUIC_LCIDM_CONN *a, const QUIC_LCIDM_CONN *b)
+diff --git a/ssl/quic/quic_srtm.c b/ssl/quic/quic_srtm.c
+index 46f675cef2..43b1618def 100644
+--- a/ssl/quic/quic_srtm.c
++++ b/ssl/quic/quic_srtm.c
+@@ -66,9 +66,24 @@ struct quic_srtm_st {
+     unsigned int alloc_failed : 1;
+ };
+ 
++/*
++ * On CHERI purecap, a pointer is a 128-bit capability and (unsigned long) holds
++ * only 8 bytes, so hashing/ordering by (unsigned long)(uintptr_t)ptr keys the
++ * LHASH on a truncated value and can let distinct capabilities collide/misindex.
++ * Key on the raw 64-bit address instead. This is a hash/order key ONLY: no
++ * pointer is ever rebuilt from it, so there is no provenance/DDC concern.
++ */
++#ifdef __CHERI_PURE_CAPABILITY__
++# define SRTM_OPAQUE_ADDR(p) ((ptraddr_t)__builtin_cheri_address_get((const void *)(p)))
++typedef ptraddr_t SRTM_OPAQUE_T;
++#else
++# define SRTM_OPAQUE_ADDR(p) ((uintptr_t)(p))
++typedef uintptr_t SRTM_OPAQUE_T;
++#endif
++
+ static unsigned long items_fwd_hash(const SRTM_ITEM *item)
+ {
+-    return (unsigned long)(uintptr_t)item->opaque;
++    return (unsigned long)SRTM_OPAQUE_ADDR(item->opaque);
+ }
+ 
+ static int items_fwd_cmp(const SRTM_ITEM *a, const SRTM_ITEM *b)
+@@ -245,12 +260,12 @@ static void sorted_insert_seq_num(SRTM_ITEM *head, SRTM_ITEM *item, SRTM_ITEM **
+  */
+ static void sorted_insert_srt(SRTM_ITEM *head, SRTM_ITEM *item, SRTM_ITEM **new_head)
+ {
+-    uintptr_t opaque = (uintptr_t)item->opaque;
++    SRTM_OPAQUE_T opaque = SRTM_OPAQUE_ADDR(item->opaque);
+     SRTM_ITEM *cur = head, **fixup = new_head;
+ 
+     *new_head = head;
+ 
+-    while (cur != NULL && (uintptr_t)cur->opaque > opaque) {
++    while (cur != NULL && SRTM_OPAQUE_ADDR(cur->opaque) > opaque) {
+         fixup = &cur->next_by_srt_blinded;
+         cur = cur->next_by_srt_blinded;
+     }
+diff --git a/test/radix/terp.c b/test/radix/terp.c
+index 9e64702908..10ce64a0c6 100644
+--- a/test/radix/terp.c
++++ b/test/radix/terp.c
+@@ -253,12 +253,31 @@ static void *openc_alloc_space(GEN_CTX *ctx, size_t num_bytes)
+ {
+     void *p;
+     size_t cur_spare, old_size, new_size, off;
++    size_t need = num_bytes;
++#ifdef __CHERI_PURE_CAPABILITY__
++    /*
++     * CHERI purecap: a capability stored (via memcpy) to an address that is not
++     * 16-byte aligned has its tag cleared, so a void* operand packed right after
++     * an 8-byte opcode would be serialized untagged and fault on later deref
++     * (AP16/AP12). Pad the bump cursor so capability-sized operands land 16-byte
++     * aligned; SRDR_get_operand mirrors the same padding on read. The build
++     * buffer base is allocator-aligned (>=16 under purecap), so offset-based
++     * alignment is absolute.
++     */
++    size_t align = (num_bytes >= sizeof(void *)) ? sizeof(void *) : 8;
++    size_t pad = (align - ((size_t)(ctx->build_buf_cur - ctx->build_buf_beg)
++                           & (align - 1))) & (align - 1);
++
++    need += pad;
++#endif
+ 
+     cur_spare = ctx->build_buf_end - ctx->build_buf_cur;
+-    if (cur_spare < num_bytes) {
++    if (cur_spare < need) {
+         off = ctx->build_buf_cur - ctx->build_buf_beg;
+         old_size = ctx->build_buf_end - ctx->build_buf_beg;
+         new_size = (old_size == 0) ? 1024 : old_size * 2;
++        while (new_size - off < need)
++            new_size *= 2;
+         p = OPENSSL_realloc(ctx->build_buf_beg, new_size);
+         if (!TEST_ptr(p))
+             return NULL;
+@@ -268,6 +287,9 @@ static void *openc_alloc_space(GEN_CTX *ctx, size_t num_bytes)
+         ctx->build_buf_end = ctx->build_buf_beg + new_size;
+     }
+ 
++#ifdef __CHERI_PURE_CAPABILITY__
++    ctx->build_buf_cur += pad;
++#endif
+     p = ctx->build_buf_cur;
+     ctx->build_buf_cur += num_bytes;
+     return p;
+@@ -342,6 +364,23 @@ static void SRDR_init(SRDR *rdr, const uint8_t *buf, size_t buf_len)
+ 
+ static ossl_inline int SRDR_get_operand(SRDR *srdr, void *buf, size_t buf_len)
+ {
++#ifdef __CHERI_PURE_CAPABILITY__
++    /*
++     * CHERI purecap: capability-sized operands were serialized 16-byte aligned
++     * (see openc_alloc_space) so their tag survives the memcpy. Skip the same
++     * alignment padding here to stay in lockstep with the writer; otherwise a
++     * void* operand would be read from an 8-byte-aligned offset with its tag
++     * cleared, faulting on later deref (strlen/%s). (AP16/AP12.)
++     */
++    size_t align = (buf_len >= sizeof(void *)) ? sizeof(void *) : 8;
++    size_t pad = (align - ((size_t)(srdr->cur - srdr->beg) & (align - 1)))
++                 & (align - 1);
++
++    if (!TEST_size_t_ge(srdr->end - srdr->cur, pad))
++        return 0; /* malformed script */
++    srdr->cur += pad;
++#endif
++
+     if (!TEST_size_t_ge(srdr->end - srdr->cur, buf_len))
+         return 0; /* malformed script */
+ 
+@@ -578,34 +617,58 @@ static void TERP_cleanup(TERP *terp)
+     terp->script_info = NULL;
+ }
+ 
++/*
++ * CHERI purecap: the interpreter stack stores capabilities (void*), which lose
++ * their tag if memcpy'd to a non-16-byte-aligned address. The stack grows
++ * downward with mixed 8- and 16-byte typed items, so round every slot up to 16
++ * bytes to keep stk_cur 16-byte aligned at all times (the base is allocator-
++ * aligned and sizes stay multiples of 16). The value sits at the low (stk_cur)
++ * end of its slot; push/pop are symmetric per typed value (AP16/AP12).
++ */
++#ifdef __CHERI_PURE_CAPABILITY__
++# define TERP_STK_SLOT(n) (((n) + 15) & ~(size_t)15)
++#else
++# define TERP_STK_SLOT(n) (n)
++#endif
++
+ static int TERP_stk_ensure_capacity(TERP *terp, size_t spare)
+ {
+     uint8_t *p;
+-    size_t old_size, new_size, off;
++    size_t old_size, new_size, used, headroom;
+ 
+-    old_size = terp->stk_end - terp->stk_beg;
+-    if (old_size >= spare)
++    /*
++     * Ensure there is room BELOW stk_cur for a downward push of `spare` bytes.
++     * (The previous check compared total size to a single item size, which never
++     * grew past the initial allocation and would underflow for a deep stack.)
++     */
++    headroom = (size_t)(terp->stk_cur - terp->stk_beg);
++    if (headroom >= spare)
+         return 1;
+ 
+-    off = terp->stk_end - terp->stk_cur;
++    used = terp->stk_end - terp->stk_cur;
++    old_size = terp->stk_end - terp->stk_beg;
+     new_size = old_size != 0 ? old_size * 2 : 256;
++    while (new_size < used + spare)
++        new_size *= 2;
+     p = OPENSSL_realloc(terp->stk_beg, new_size);
+     if (!TEST_ptr(p))
+         return 0;
+ 
+     terp->stk_beg = p;
+     terp->stk_end = terp->stk_beg + new_size;
+-    terp->stk_cur = terp->stk_end - off;
++    terp->stk_cur = terp->stk_end - used;
+     return 1;
+ }
+ 
+ static ossl_inline int TERP_stk_push(TERP *terp,
+     const void *buf, size_t buf_len)
+ {
+-    if (!TEST_true(TERP_stk_ensure_capacity(terp, buf_len)))
++    size_t slot = TERP_STK_SLOT(buf_len);
++
++    if (!TEST_true(TERP_stk_ensure_capacity(terp, slot)))
+         return 0;
+ 
+-    terp->stk_cur -= buf_len;
++    terp->stk_cur -= slot;
+     memcpy(terp->stk_cur, buf, buf_len);
+     return 1;
+ }
+@@ -613,11 +676,13 @@ static ossl_inline int TERP_stk_push(TERP *terp,
+ static ossl_inline int TERP_stk_pop(TERP *terp,
+     void *buf, size_t buf_len)
+ {
+-    if (!TEST_size_t_ge(terp->stk_end - terp->stk_cur, buf_len))
++    size_t slot = TERP_STK_SLOT(buf_len);
++
++    if (!TEST_size_t_ge(terp->stk_end - terp->stk_cur, slot))
+         return 0;
+ 
+     memcpy(buf, terp->stk_cur, buf_len);
+-    terp->stk_cur += buf_len;
++    terp->stk_cur += slot;
+     return 1;
+ }
+ 

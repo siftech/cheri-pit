@@ -1,0 +1,2266 @@
+diff --git a/lib/compress/zstd_compress.c b/lib/compress/zstd_compress.c
+index d928b1d3e..243885cf4 100644
+--- a/lib/compress/zstd_compress.c
++++ b/lib/compress/zstd_compress.c
+@@ -2143,6 +2143,16 @@ static size_t ZSTD_resetCCtx_internal(ZSTD_CCtx* zc,
+         int const dictTooBig = ZSTD_dictTooBig(loadedDictSize);
+         ZSTD_indexResetPolicy_e needsIndexReset =
+             (indexTooClose || dictTooBig || !zc->initialized) ? ZSTDirp_reset : ZSTDirp_continue;
++#if defined(__CHERI_PURE_CAPABILITY__)
++        /* AP21: On CHERI, window.base is a virtual pointer derived from the
++         * source buffer via __builtin_cheri_address_set().  When a CCtx is
++         * reused, distanceFromBase grows by the previous input size, and once
++         * it exceeds the source capability's representable range the tag is
++         * cleared, causing CHERITAG faults on all base-derived accesses.
++         * Force an index reset on every CCtx reuse to keep base close to ip.
++         */
++        needsIndexReset = ZSTDirp_reset;
++#endif
+ 
+         size_t const neededSpace =
+             ZSTD_estimateCCtxSize_usingCCtxParams_internal(
+@@ -2353,8 +2363,9 @@ ZSTD_resetCCtx_byAttachingCDict(ZSTD_CCtx* cctx,
+         assert(cctx->appliedParams.cParams.strategy == adjusted_cdict_cParams.strategy);
+     }
+ 
+-    {   const U32 cdictEnd = (U32)( cdict->matchState.window.nextSrc
+-                                  - cdict->matchState.window.base);
++    {   const U32 cdictEnd = ZSTD_wIdx( cdict->matchState.window.nextSrc,
++                                  cdict->matchState.window.base,
++                                  ZSTD_W_BASEADJ(cdict->matchState.window));
+         const U32 cdictLen = cdictEnd - cdict->matchState.window.dictLimit;
+         if (cdictLen == 0) {
+             /* don't even attach dictionaries with no contents */
+@@ -2367,7 +2378,8 @@ ZSTD_resetCCtx_byAttachingCDict(ZSTD_CCtx* cctx,
+              * when they are translated to the working context's index space. */
+             if (cctx->blockState.matchState.window.dictLimit < cdictEnd) {
+                 cctx->blockState.matchState.window.nextSrc =
+-                    cctx->blockState.matchState.window.base + cdictEnd;
++                    ZSTD_wPtr(cctx->blockState.matchState.window.base, cdictEnd,
++                              ZSTD_W_BASEADJ(cctx->blockState.matchState.window));
+                 ZSTD_window_clear(&cctx->blockState.matchState.window);
+             }
+             /* loadedDictEnd is expressed within the referential of the active context */
+@@ -3290,8 +3302,9 @@ static size_t ZSTD_buildSeqStore(ZSTD_CCtx* zc, const void* src, size_t srcSize)
+ 
+     /* limited update after a very long match */
+     {   const BYTE* const base = ms->window.base;
++        U32 const baseAdj = ZSTD_W_BASEADJ(ms->window);
+         const BYTE* const istart = (const BYTE*)src;
+-        const U32 curr = (U32)(istart-base);
++        const U32 curr = ZSTD_wIdx(istart, base, baseAdj);
+         if (sizeof(ptrdiff_t)==8) assert(istart - base < (ptrdiff_t)(U32)(-1));   /* ensure no overflow */
+         if (curr > ms->nextToUpdate + 384)
+             ms->nextToUpdate = curr - MIN(192, (U32)(curr - ms->nextToUpdate - 384));
+@@ -4954,7 +4967,7 @@ ZSTD_loadDictionaryContent(ZSTD_MatchState_t* ms,
+     if (loadLdmDict) { /* Load the entire dict into LDM matchfinders. */
+         DEBUGLOG(4, "ZSTD_loadDictionaryContent: Trigger loadLdmDict");
+         ZSTD_window_update(&ls->window, src, srcSize, /* forceNonContiguous */ 0);
+-        ls->loadedDictEnd = params->forceWindow ? 0 : (U32)(iend - ls->window.base);
++        ls->loadedDictEnd = params->forceWindow ? 0 : ZSTD_wIdx(iend, ls->window.base, ZSTD_W_BASEADJ(ls->window));
+         ZSTD_ldm_fillHashTable(ls, ip, iend, &params->ldmParams);
+         DEBUGLOG(4, "ZSTD_loadDictionaryContent: ZSTD_ldm_fillHashTable completes");
+     }
+@@ -4968,8 +4981,8 @@ ZSTD_loadDictionaryContent(ZSTD_MatchState_t* ms,
+         }
+     }
+ 
+-    ms->nextToUpdate = (U32)(ip - ms->window.base);
+-    ms->loadedDictEnd = params->forceWindow ? 0 : (U32)(iend - ms->window.base);
++    ms->nextToUpdate = ZSTD_wIdx(ip, ms->window.base, ZSTD_W_BASEADJ(ms->window));
++    ms->loadedDictEnd = params->forceWindow ? 0 : ZSTD_wIdx(iend, ms->window.base, ZSTD_W_BASEADJ(ms->window));
+     ms->forceNonContiguous = params->deterministicRefPrefix;
+ 
+     if (srcSize <= HASH_READ_SIZE) return 0;
+@@ -5035,7 +5048,7 @@ ZSTD_loadDictionaryContent(ZSTD_MatchState_t* ms,
+         assert(0);  /* not possible : not a valid strategy id */
+     }
+ 
+-    ms->nextToUpdate = (U32)(iend - ms->window.base);
++    ms->nextToUpdate = ZSTD_wIdx(iend, ms->window.base, ZSTD_W_BASEADJ(ms->window));
+     return 0;
+ }
+ 
+diff --git a/lib/compress/zstd_compress_internal.h b/lib/compress/zstd_compress_internal.h
+index ca5e2a4c5..4f32f83db 100644
+--- a/lib/compress/zstd_compress_internal.h
++++ b/lib/compress/zstd_compress_internal.h
+@@ -261,8 +261,49 @@ typedef struct {
+                                 * ZSTD_window_init(). Useful for debugging coredumps
+                                 * and for ZSTD_WINDOW_OVERFLOW_CORRECT_FREQUENTLY.
+                                 */
++#if defined(__CHERI_PURE_CAPABILITY__)
++    /* AP21: on CHERI purecap a virtual base `src - index` is unrepresentable once the
++     * index exceeds ~half the buffer length (capability bounds are monotonic), which would
++     * silently drop the tag and break (or discard) extDict/refPrefix matching. Instead we
++     * keep `base` and `dictBase` as IN-BOUNDS capabilities pointing at their real segment
++     * buffers, and carry the virtual-base offset as a separate integer index adjustment.
++     * Invariants:  base    + (idx - baseAdj)     == real address for a regular index
++     *              dictBase + (idx - dictBaseAdj) == real address for an extDict index
++     * On non-purecap both adjustments are implicitly 0 and base/dictBase stay virtual. */
++    U32 baseAdj;               /* index that `base` (in-bounds) corresponds to */
++    U32 dictBaseAdj;           /* index that `dictBase` (in-bounds) corresponds to */
++#endif
+ } ZSTD_window_t;
+ 
++/* AP21 helpers: translate between virtual indices and real (in-bounds) pointers.
++ * On non-purecap the adjustment is 0, so these reduce EXACTLY to the original
++ * `base + idx` / `(U32)(ptr - base)`. Precondition for ZSTD_wPtr: idx >= adj (always true
++ * for a regular index vs baseAdj and for an extDict index vs dictBaseAdj). */
++MEM_STATIC U32 ZSTD_wIdx(const BYTE* ptr, const BYTE* base, U32 adj) {
++    return (U32)(ptr - base) + adj;
++}
++MEM_STATIC const BYTE* ZSTD_wPtr(const BYTE* base, U32 idx, U32 adj) {
++    /* The TRUE index-space offset is (idx - adj), a small SIGNED value within +/- the
++     * window size (< 2^31 for windowLog <= 31). Both idx and adj are stored modulo 2^32 and
++     * are reduced by the same amount at each overflow correction, so `adj` may have wrapped
++     * past 0; computing (idx - adj) in U32 (modular) and then re-interpreting as S32
++     * recovers the true small signed offset regardless of any wrap. base/dictBase are kept
++     * IN-BOUNDS and never moved, so this stays within the capability. On non-CHERI adj==0
++     * and this is exactly `base + idx`. */
++    return base + (ptrdiff_t)(S32)((U32)idx - (U32)adj);
++}
++#if defined(__CHERI_PURE_CAPABILITY__)
++#  define ZSTD_W_BASEADJ(w)  ((w).baseAdj)
++#  define ZSTD_W_DICTADJ(w)  ((w).dictBaseAdj)
++#  define ZSTD_W_SET_BASEADJ(w, v)  ((w).baseAdj = (U32)(v))
++#  define ZSTD_W_SET_DICTADJ(w, v)  ((w).dictBaseAdj = (U32)(v))
++#else
++#  define ZSTD_W_BASEADJ(w)  (0U)
++#  define ZSTD_W_DICTADJ(w)  (0U)
++#  define ZSTD_W_SET_BASEADJ(w, v)  ((void)0)
++#  define ZSTD_W_SET_DICTADJ(w, v)  ((void)0)
++#endif
++
+ #define ZSTD_WINDOW_START_INDEX 2
+ 
+ typedef struct ZSTD_MatchState_t ZSTD_MatchState_t;
+@@ -1040,8 +1081,7 @@ MEM_STATIC U64 ZSTD_rollingHash_rotate(U64 hash, BYTE toRemove, BYTE toAdd, U64
+  */
+ MEM_STATIC void ZSTD_window_clear(ZSTD_window_t* window)
+ {
+-    size_t const endT = (size_t)(window->nextSrc - window->base);
+-    U32 const end = (U32)endT;
++    U32 const end = ZSTD_wIdx(window->nextSrc, window->base, ZSTD_W_BASEADJ(*window));
+ 
+     window->lowLimit = end;
+     window->dictLimit = end;
+@@ -1051,7 +1091,7 @@ MEM_STATIC U32 ZSTD_window_isEmpty(ZSTD_window_t const window)
+ {
+     return window.dictLimit == ZSTD_WINDOW_START_INDEX &&
+            window.lowLimit == ZSTD_WINDOW_START_INDEX &&
+-           (window.nextSrc - window.base) == ZSTD_WINDOW_START_INDEX;
++           ZSTD_wIdx(window.nextSrc, window.base, ZSTD_W_BASEADJ(window)) == ZSTD_WINDOW_START_INDEX;
+ }
+ 
+ /**
+@@ -1101,7 +1141,7 @@ MEM_STATIC U32 ZSTD_window_canOverflowCorrect(ZSTD_window_t const window,
+                                               void const* src)
+ {
+     U32 const cycleSize = 1u << cycleLog;
+-    U32 const curr = (U32)((BYTE const*)src - window.base);
++    U32 const curr = ZSTD_wIdx((BYTE const*)src, window.base, ZSTD_W_BASEADJ(window));
+     U32 const minIndexToOverflowCorrect = cycleSize
+                                         + MAX(maxDist, cycleSize)
+                                         + ZSTD_WINDOW_START_INDEX;
+@@ -1136,7 +1176,7 @@ MEM_STATIC U32 ZSTD_window_needOverflowCorrection(ZSTD_window_t const window,
+                                                   void const* src,
+                                                   void const* srcEnd)
+ {
+-    U32 const curr = (U32)((BYTE const*)srcEnd - window.base);
++    U32 const curr = ZSTD_wIdx((BYTE const*)srcEnd, window.base, ZSTD_W_BASEADJ(window));
+     if (ZSTD_WINDOW_OVERFLOW_CORRECT_FREQUENTLY) {
+         if (ZSTD_window_canOverflowCorrect(window, cycleLog, maxDist, loadedDictEnd, src)) {
+             return 1;
+@@ -1180,7 +1220,7 @@ U32 ZSTD_window_correctOverflow(ZSTD_window_t* window, U32 cycleLog,
+      */
+     U32 const cycleSize = 1u << cycleLog;
+     U32 const cycleMask = cycleSize - 1;
+-    U32 const curr = (U32)((BYTE const*)src - window->base);
++    U32 const curr = ZSTD_wIdx((BYTE const*)src, window->base, ZSTD_W_BASEADJ(*window));
+     U32 const currentCycle = curr & cycleMask;
+     /* Ensure newCurrent - maxDist >= ZSTD_WINDOW_START_INDEX. */
+     U32 const currentCycleCorrection = currentCycle < ZSTD_WINDOW_START_INDEX
+@@ -1202,8 +1242,21 @@ U32 ZSTD_window_correctOverflow(ZSTD_window_t* window, U32 cycleLog,
+         assert(correction > 1<<28);
+     }
+ 
++#if defined(__CHERI_PURE_CAPABILITY__)
++    /* AP21: base and dictBase are IN-BOUNDS capabilities to their real buffers (which may be
++     * separate allocations, or a tiny placeholder when unused); baseAdj/dictBaseAdj hold the
++     * virtual-base offsets. Reducing every stored index by `correction` is therefore just a
++     * reduction of the adjustments by the same amount -- the pointers (and their tags/bounds)
++     * are left untouched, so no tag can be cleared and nothing must be re-derived. The
++     * adjustments may wrap past 0; ZSTD_wPtr/ZSTD_wIdx consume them modulo 2^32, so that is
++     * harmless (a moved-forward pointer, by contrast, would blow the bounds of a small or
++     * separate dictBase allocation). */
++    ZSTD_W_SET_BASEADJ(*window, ZSTD_W_BASEADJ(*window) - correction);
++    ZSTD_W_SET_DICTADJ(*window, ZSTD_W_DICTADJ(*window) - correction);
++#else
+     window->base += correction;
+     window->dictBase += correction;
++#endif
+     if (window->lowLimit < correction + ZSTD_WINDOW_START_INDEX) {
+         window->lowLimit = ZSTD_WINDOW_START_INDEX;
+     } else {
+@@ -1259,7 +1312,7 @@ ZSTD_window_enforceMaxDist(ZSTD_window_t* window,
+                            U32*  loadedDictEndPtr,
+                      const ZSTD_MatchState_t** dictMatchStatePtr)
+ {
+-    U32 const blockEndIdx = (U32)((BYTE const*)blockEnd - window->base);
++    U32 const blockEndIdx = ZSTD_wIdx((BYTE const*)blockEnd, window->base, ZSTD_W_BASEADJ(*window));
+     U32 const loadedDictEnd = (loadedDictEndPtr != NULL) ? *loadedDictEndPtr : 0;
+     DEBUGLOG(5, "ZSTD_window_enforceMaxDist: blockEndIdx=%u, maxDist=%u, loadedDictEnd=%u",
+                 (unsigned)blockEndIdx, (unsigned)maxDist, (unsigned)loadedDictEnd);
+@@ -1306,7 +1359,7 @@ ZSTD_checkDictValidity(const ZSTD_window_t* window,
+ {
+     assert(loadedDictEndPtr != NULL);
+     assert(dictMatchStatePtr != NULL);
+-    {   U32 const blockEndIdx = (U32)((BYTE const*)blockEnd - window->base);
++    {   U32 const blockEndIdx = ZSTD_wIdx((BYTE const*)blockEnd, window->base, ZSTD_W_BASEADJ(*window));
+         U32 const loadedDictEnd = *loadedDictEndPtr;
+         DEBUGLOG(5, "ZSTD_checkDictValidity: blockEndIdx=%u, maxDist=%u, loadedDictEnd=%u",
+                     (unsigned)blockEndIdx, (unsigned)maxDist, (unsigned)loadedDictEnd);
+@@ -1365,22 +1418,36 @@ U32 ZSTD_window_update(ZSTD_window_t* window,
+     /* Check if blocks follow each other */
+     if (src != window->nextSrc || forceNonContiguous) {
+         /* not contiguous */
+-        size_t const distanceFromBase = (size_t)(window->nextSrc - window->base);
++        size_t const distanceFromBase =
++            (size_t)ZSTD_wIdx(window->nextSrc, window->base, ZSTD_W_BASEADJ(*window));
+         DEBUGLOG(5, "Non contiguous blocks, new segment starts at %u", window->dictLimit);
+         window->lowLimit = window->dictLimit;
+         assert(distanceFromBase == (size_t)(U32)distanceFromBase);  /* should never overflow */
+         window->dictLimit = (U32)distanceFromBase;
++        /* The current prefix becomes the extDict: dictBase inherits the old (in-bounds on
++         * CHERI) base and its index adjustment, so extDict accesses still resolve to the old
++         * segment's real buffer. */
+         window->dictBase = window->base;
++#if defined(__CHERI_PURE_CAPABILITY__)
++        /* AP21: keep base IN-BOUNDS (= the new segment's real start `ip`) and record its
++         * virtual index in baseAdj, instead of the unrepresentable virtual pointer
++         * `ip - distanceFromBase`. dictBase keeps the previous segment's adjustment. */
++        ZSTD_W_SET_DICTADJ(*window, ZSTD_W_BASEADJ(*window));
++        window->base = ip;
++        ZSTD_W_SET_BASEADJ(*window, distanceFromBase);
++#else
+         window->base = ip - distanceFromBase;
++#endif
+         /* ms->nextToUpdate = window->dictLimit; */
+         if (window->dictLimit - window->lowLimit < HASH_READ_SIZE) window->lowLimit = window->dictLimit;   /* too small extDict */
+         contiguous = 0;
+     }
+     window->nextSrc = ip + srcSize;
+     /* if input and dictionary overlap : reduce dictionary (area presumed modified by input) */
+-    if ( (ip+srcSize > window->dictBase + window->lowLimit)
+-       & (ip < window->dictBase + window->dictLimit)) {
+-        size_t const highInputIdx = (size_t)((ip + srcSize) - window->dictBase);
++    if ( (ip+srcSize > ZSTD_wPtr(window->dictBase, window->lowLimit, ZSTD_W_DICTADJ(*window)))
++       & (ip < ZSTD_wPtr(window->dictBase, window->dictLimit, ZSTD_W_DICTADJ(*window)))) {
++        size_t const highInputIdx =
++            (size_t)ZSTD_wIdx(ip + srcSize, window->dictBase, ZSTD_W_DICTADJ(*window));
+         U32 const lowLimitMax = (highInputIdx > (size_t)window->dictLimit) ? window->dictLimit : (U32)highInputIdx;
+         assert(highInputIdx < UINT_MAX);
+         window->lowLimit = lowLimitMax;
+diff --git a/lib/compress/zstd_cwksp.h b/lib/compress/zstd_cwksp.h
+index 77518002d..1a1556a77 100644
+--- a/lib/compress/zstd_cwksp.h
++++ b/lib/compress/zstd_cwksp.h
+@@ -19,6 +19,33 @@
+ #include "../common/portability_macros.h"
+ #include "../common/compiler.h" /* ZS2_isPower2 */
+ 
++#if defined(__CHERI_PURE_CAPABILITY__)
++/* AP12 (CHERI representability / large-allocation free):
++ * On CHERI purecap (Morello), musl's mallocng cannot FREE a single allocation
++ * >= 4GiB (2^32 bytes): free() faults with SIGSEGV si_code=SEGV_CPERR inside
++ * get_meta() once the heap has any realistic activity (reproducible standalone
++ * with a plain malloc(>=4GiB)+free(), zero zstd involvement; a single clean
++ * malloc frees fine, but normal heap state triggers it deterministically).
++ * `zstd --max` requests a ~8.6GiB compression workspace (dominated by the
++ * ldmHashLog=30 long-distance-match table, 2^30 * 8 bytes), so its cwksp free
++ * traps. The native glibc oracle is unaffected. We cannot edit musl (read-only
++ * infra) and must not shrink the workspace (that would change compression
++ * output). Instead, for the default allocator we back workspaces at/above the
++ * threshold with mmap()/munmap(), which handle multi-GiB regions correctly and
++ * do not change compression behavior at all. */
++#include <sys/mman.h>
++#define ZSTD_CWKSP_MMAP_THRESHOLD (((size_t)1) << 32) /* 4 GiB */
++
++MEM_STATIC void* ZSTD_cwksp_mmap_alloc(size_t size) {
++    void* p = mmap(NULL, size, PROT_READ | PROT_WRITE,
++                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++    return (p == MAP_FAILED) ? NULL : p;
++}
++MEM_STATIC void ZSTD_cwksp_mmap_free(void* ptr, size_t size) {
++    if (ptr != NULL) munmap(ptr, size);
++}
++#endif /* __CHERI_PURE_CAPABILITY__ */
++
+ /*-*************************************
+ *  Constants
+ ***************************************/
+@@ -490,6 +517,12 @@ MEM_STATIC void* ZSTD_cwksp_reserve_table(ZSTD_cwksp* ws, size_t bytes)
+  */
+ MEM_STATIC void* ZSTD_cwksp_reserve_object(ZSTD_cwksp* ws, size_t bytes)
+ {
++#if defined(__CHERI_PURE_CAPABILITY__)
++    /* AP12: On CHERI purecap, ZSTD_ALIGNOF(void*) is 16 (128-bit capabilities),
++     * but callers may request sizes that are only 8-byte aligned.
++     * Round up bytes to capability alignment before the assertion. */
++    bytes = (bytes + ZSTD_ALIGNOF(void*) - 1) & ~(ZSTD_ALIGNOF(void*) - 1);
++#endif
+     size_t const roundedBytes = ZSTD_cwksp_align(bytes, sizeof(void*));
+     void* alloc = ws->objectEnd;
+     void* end = (BYTE*)alloc + roundedBytes;
+@@ -538,7 +571,14 @@ MEM_STATIC void* ZSTD_cwksp_reserve_object_aligned(ZSTD_cwksp* ws, size_t byteSi
+     if (start == NULL) return NULL;
+     if (surplus == 0) return start;
+     assert(ZSTD_isPower2(alignment));
++#if defined(__CHERI_PURE_CAPABILITY__)
++    /* AP03: Use __builtin_align_up to preserve capability provenance
++     * instead of casting pointer through size_t for alignment. */
++    (void)mask;
++    return __builtin_align_up(start, alignment);
++#else
+     return (void*)(((size_t)start + surplus) & ~mask);
++#endif
+ }
+ 
+ MEM_STATIC void ZSTD_cwksp_mark_tables_dirty(ZSTD_cwksp* ws)
+@@ -687,7 +727,16 @@ MEM_STATIC void ZSTD_cwksp_init(ZSTD_cwksp* ws, void* start, size_t size, ZSTD_c
+ }
+ 
+ MEM_STATIC size_t ZSTD_cwksp_create(ZSTD_cwksp* ws, size_t size, ZSTD_customMem customMem) {
+-    void* workspace = ZSTD_customMalloc(size, customMem);
++    void* workspace;
++#if defined(__CHERI_PURE_CAPABILITY__)
++    /* See ZSTD_CWKSP_MMAP_THRESHOLD above: back large workspaces with mmap so
++     * their free path (munmap) avoids the musl >=4GiB free fault. Only for the
++     * default allocator; a user-supplied customAlloc keeps its own alloc/free. */
++    if (customMem.customAlloc == NULL && size >= ZSTD_CWKSP_MMAP_THRESHOLD) {
++        workspace = ZSTD_cwksp_mmap_alloc(size);
++    } else
++#endif
++    workspace = ZSTD_customMalloc(size, customMem);
+     DEBUGLOG(4, "cwksp: creating new workspace with %zd bytes", size);
+     RETURN_ERROR_IF(workspace == NULL, memory_allocation, "NULL pointer!");
+     ZSTD_cwksp_init(ws, workspace, size, ZSTD_cwksp_dynamic_alloc);
+@@ -697,6 +746,24 @@ MEM_STATIC size_t ZSTD_cwksp_create(ZSTD_cwksp* ws, size_t size, ZSTD_customMem
+ MEM_STATIC void ZSTD_cwksp_free(ZSTD_cwksp* ws, ZSTD_customMem customMem) {
+     void *ptr = ws->workspace;
+     DEBUGLOG(4, "cwksp: freeing workspace");
++#if defined(__CHERI_PURE_CAPABILITY__)
++    /* Match the mmap-backed allocation condition in ZSTD_cwksp_create. The size
++     * is captured here BEFORE the struct is zeroed below. workspaceEnd-workspace
++     * equals the size passed to ZSTD_cwksp_create (set once in ZSTD_cwksp_init).
++     * Static (user-owned) workspaces are never mmap-backed and never freed here. */
++    {
++        size_t const wsSize = (size_t)((BYTE*)ws->workspaceEnd - (BYTE*)ws->workspace);
++        int const wsMmapped = (ptr != NULL)
++                           && (customMem.customFree == NULL)
++                           && (ws->isStatic == ZSTD_cwksp_dynamic_alloc)
++                           && (wsSize >= ZSTD_CWKSP_MMAP_THRESHOLD);
++        if (wsMmapped) {
++            ZSTD_memset(ws, 0, sizeof(ZSTD_cwksp));
++            ZSTD_cwksp_mmap_free(ptr, wsSize);
++            return;
++        }
++    }
++#endif
+ #if ZSTD_MEMORY_SANITIZER && !defined(ZSTD_MSAN_DONT_POISON_WORKSPACE)
+     if (ptr != NULL && customMem.customFree != NULL) {
+         __msan_unpoison(ptr, ZSTD_cwksp_sizeof(ws));
+diff --git a/lib/compress/zstd_double_fast.c b/lib/compress/zstd_double_fast.c
+index 1a266e7d9..e7a3452b3 100644
+--- a/lib/compress/zstd_double_fast.c
++++ b/lib/compress/zstd_double_fast.c
+@@ -25,7 +25,8 @@ void ZSTD_fillDoubleHashTableForCDict(ZSTD_MatchState_t* ms,
+     U32* const hashSmall = ms->chainTable;
+     U32  const hBitsS = cParams->chainLog + ZSTD_SHORT_CACHE_TAG_BITS;
+     const BYTE* const base = ms->window.base;
+-    const BYTE* ip = base + ms->nextToUpdate;
++    U32 const baseAdj = ZSTD_W_BASEADJ(ms->window);
++    const BYTE* ip = ZSTD_wPtr(base, ms->nextToUpdate, baseAdj);
+     const BYTE* const iend = ((const BYTE*)end) - HASH_READ_SIZE;
+     const U32 fastHashFillStep = 3;
+ 
+@@ -34,7 +35,7 @@ void ZSTD_fillDoubleHashTableForCDict(ZSTD_MatchState_t* ms,
+      * is empty.
+      */
+     for (; ip + fastHashFillStep - 1 <= iend; ip += fastHashFillStep) {
+-        U32 const curr = (U32)(ip - base);
++        U32 const curr = ZSTD_wIdx(ip, base, baseAdj);
+         U32 i;
+         for (i = 0; i < fastHashFillStep; ++i) {
+             size_t const smHashAndTag = ZSTD_hashPtr(ip + i, hBitsS, mls);
+@@ -63,7 +64,8 @@ void ZSTD_fillDoubleHashTableForCCtx(ZSTD_MatchState_t* ms,
+     U32* const hashSmall = ms->chainTable;
+     U32  const hBitsS = cParams->chainLog;
+     const BYTE* const base = ms->window.base;
+-    const BYTE* ip = base + ms->nextToUpdate;
++    U32 const baseAdj = ZSTD_W_BASEADJ(ms->window);
++    const BYTE* ip = ZSTD_wPtr(base, ms->nextToUpdate, baseAdj);
+     const BYTE* const iend = ((const BYTE*)end) - HASH_READ_SIZE;
+     const U32 fastHashFillStep = 3;
+ 
+@@ -72,7 +74,7 @@ void ZSTD_fillDoubleHashTableForCCtx(ZSTD_MatchState_t* ms,
+      * is empty.
+      */
+     for (; ip + fastHashFillStep - 1 <= iend; ip += fastHashFillStep) {
+-        U32 const curr = (U32)(ip - base);
++        U32 const curr = ZSTD_wIdx(ip, base, baseAdj);
+         U32 i;
+         for (i = 0; i < fastHashFillStep; ++i) {
+             size_t const smHash = ZSTD_hashPtr(ip + i, hBitsS, mls);
+@@ -112,12 +114,13 @@ size_t ZSTD_compressBlock_doubleFast_noDict_generic(
+     U32* const hashSmall = ms->chainTable;
+     const U32 hBitsS = cParams->chainLog;
+     const BYTE* const base = ms->window.base;
++    U32 const baseAdj = ZSTD_W_BASEADJ(ms->window);
+     const BYTE* const istart = (const BYTE*)src;
+     const BYTE* anchor = istart;
+-    const U32 endIndex = (U32)((size_t)(istart - base) + srcSize);
++    const U32 endIndex = (U32)((size_t)ZSTD_wIdx(istart, base, baseAdj) + srcSize);
+     /* presumes that, if there is a dictionary, it must be using Attach mode */
+     const U32 prefixLowestIndex = ZSTD_getLowestPrefixIndex(ms, endIndex, cParams->windowLog);
+-    const BYTE* const prefixLowest = base + prefixLowestIndex;
++    const BYTE* const prefixLowest = ZSTD_wPtr(base, prefixLowestIndex, baseAdj);
+     const BYTE* const iend = istart + srcSize;
+     const BYTE* const ilimit = iend - HASH_READ_SIZE;
+     U32 offset_1=rep[0], offset_2=rep[1];
+@@ -156,7 +159,7 @@ size_t ZSTD_compressBlock_doubleFast_noDict_generic(
+     /* init */
+     ip += ((ip - prefixLowest) == 0);
+     {
+-        U32 const current = (U32)(ip - base);
++        U32 const current = ZSTD_wIdx(ip, base, baseAdj);
+         U32 const windowLow = ZSTD_getLowestPrefixIndex(ms, current, cParams->windowLog);
+         U32 const maxRep = current - windowLow;
+         if (offset_2 > maxRep) offsetSaved2 = offset_2, offset_2 = 0;
+@@ -175,14 +178,14 @@ size_t ZSTD_compressBlock_doubleFast_noDict_generic(
+ 
+         hl0 = ZSTD_hashPtr(ip, hBitsL, 8);
+         idxl0 = hashLong[hl0];
+-        matchl0 = base + idxl0;
++        matchl0 = ZSTD_wPtr(base, idxl0, baseAdj);
+ 
+         /* Inner Loop: one iteration per search / position */
+         do {
+             const size_t hs0 = ZSTD_hashPtr(ip, hBitsS, mls);
+             const U32 idxs0 = hashSmall[hs0];
+-            curr = (U32)(ip-base);
+-            matchs0 = base + idxs0;
++            curr = ZSTD_wIdx(ip, base, baseAdj);
++            matchs0 = ZSTD_wPtr(base, idxs0, baseAdj);
+ 
+             hashLong[hl0] = hashSmall[hs0] = curr;   /* update hash tables */
+ 
+@@ -211,7 +214,7 @@ size_t ZSTD_compressBlock_doubleFast_noDict_generic(
+             }   }
+ 
+             idxl1 = hashLong[hl1];
+-            matchl1 = base + idxl1;
++            matchl1 = ZSTD_wPtr(base, idxl1, baseAdj);
+ 
+             /* Same optimization as matchl0 above */
+             matchs0_safe = ZSTD_selectAddr(idxs0, prefixLowestIndex, matchs0, &dummy[0]);
+@@ -284,7 +287,7 @@ _match_found: /* requires ip, offset, mLength */
+              * more predictable test. The minmatch even if we take a short match is
+              * 4 bytes, so as long as step, the distance between ip and ip1
+              * (initially) is less than 4, we know ip1 < new ip. */
+-            hashLong[hl1] = (U32)(ip1 - base);
++            hashLong[hl1] = ZSTD_wIdx(ip1, base, baseAdj);
+         }
+ 
+         ZSTD_storeSeq(seqStore, (size_t)(ip-anchor), anchor, iend, OFFSET_TO_OFFBASE(offset), mLength);
+@@ -298,10 +301,10 @@ _match_stored:
+             /* Complementary insertion */
+             /* done after iLimit test, as candidates could be > iend-8 */
+             {   U32 const indexToInsert = curr+2;
+-                hashLong[ZSTD_hashPtr(base+indexToInsert, hBitsL, 8)] = indexToInsert;
+-                hashLong[ZSTD_hashPtr(ip-2, hBitsL, 8)] = (U32)(ip-2-base);
+-                hashSmall[ZSTD_hashPtr(base+indexToInsert, hBitsS, mls)] = indexToInsert;
+-                hashSmall[ZSTD_hashPtr(ip-1, hBitsS, mls)] = (U32)(ip-1-base);
++                hashLong[ZSTD_hashPtr(ZSTD_wPtr(base, indexToInsert, baseAdj), hBitsL, 8)] = indexToInsert;
++                hashLong[ZSTD_hashPtr(ip-2, hBitsL, 8)] = ZSTD_wIdx(ip-2, base, baseAdj);
++                hashSmall[ZSTD_hashPtr(ZSTD_wPtr(base, indexToInsert, baseAdj), hBitsS, mls)] = indexToInsert;
++                hashSmall[ZSTD_hashPtr(ip-1, hBitsS, mls)] = ZSTD_wIdx(ip-1, base, baseAdj);
+             }
+ 
+             /* check immediate repcode */
+@@ -311,8 +314,8 @@ _match_stored:
+                 /* store sequence */
+                 size_t const rLength = ZSTD_count(ip+4, ip+4-offset_2, iend) + 4;
+                 U32 const tmpOff = offset_2; offset_2 = offset_1; offset_1 = tmpOff;  /* swap offset_2 <=> offset_1 */
+-                hashSmall[ZSTD_hashPtr(ip, hBitsS, mls)] = (U32)(ip-base);
+-                hashLong[ZSTD_hashPtr(ip, hBitsL, 8)] = (U32)(ip-base);
++                hashSmall[ZSTD_hashPtr(ip, hBitsS, mls)] = ZSTD_wIdx(ip, base, baseAdj);
++                hashLong[ZSTD_hashPtr(ip, hBitsL, 8)] = ZSTD_wIdx(ip, base, baseAdj);
+                 ZSTD_storeSeq(seqStore, 0, anchor, iend, REPCODE1_TO_OFFBASE, rLength);
+                 ip += rLength;
+                 anchor = ip;
+@@ -336,13 +339,14 @@ size_t ZSTD_compressBlock_doubleFast_dictMatchState_generic(
+     U32* const hashSmall = ms->chainTable;
+     const U32 hBitsS = cParams->chainLog;
+     const BYTE* const base = ms->window.base;
++    U32 const baseAdj = ZSTD_W_BASEADJ(ms->window);
+     const BYTE* const istart = (const BYTE*)src;
+     const BYTE* ip = istart;
+     const BYTE* anchor = istart;
+-    const U32 endIndex = (U32)((size_t)(istart - base) + srcSize);
++    const U32 endIndex = (U32)((size_t)ZSTD_wIdx(istart, base, baseAdj) + srcSize);
+     /* presumes that, if there is a dictionary, it must be using Attach mode */
+     const U32 prefixLowestIndex = ZSTD_getLowestPrefixIndex(ms, endIndex, cParams->windowLog);
+-    const BYTE* const prefixLowest = base + prefixLowestIndex;
++    const BYTE* const prefixLowest = ZSTD_wPtr(base, prefixLowestIndex, baseAdj);
+     const BYTE* const iend = istart + srcSize;
+     const BYTE* const ilimit = iend - HASH_READ_SIZE;
+     U32 offset_1=rep[0], offset_2=rep[1];
+@@ -353,9 +357,10 @@ size_t ZSTD_compressBlock_doubleFast_dictMatchState_generic(
+     const U32* const dictHashSmall = dms->chainTable;
+     const U32 dictStartIndex       = dms->window.dictLimit;
+     const BYTE* const dictBase     = dms->window.base;
+-    const BYTE* const dictStart    = dictBase + dictStartIndex;
++    U32 const dictBaseAdj          = ZSTD_W_BASEADJ(dms->window);
++    const BYTE* const dictStart    = ZSTD_wPtr(dictBase, dictStartIndex, dictBaseAdj);
+     const BYTE* const dictEnd      = dms->window.nextSrc;
+-    const U32 dictIndexDelta       = prefixLowestIndex - (U32)(dictEnd - dictBase);
++    const U32 dictIndexDelta       = prefixLowestIndex - ZSTD_wIdx(dictEnd, dictBase, dictBaseAdj);
+     const U32 dictHBitsL           = dictCParams->hashLog + ZSTD_SHORT_CACHE_TAG_BITS;
+     const U32 dictHBitsS           = dictCParams->chainLog + ZSTD_SHORT_CACHE_TAG_BITS;
+     const U32 dictAndPrefixLength  = (U32)((ip - prefixLowest) + (dictEnd - dictStart));
+@@ -392,15 +397,15 @@ size_t ZSTD_compressBlock_doubleFast_dictMatchState_generic(
+         U32 const dictMatchIndexAndTagS = dictHashSmall[dictHashAndTagS >> ZSTD_SHORT_CACHE_TAG_BITS];
+         int const dictTagsMatchL = ZSTD_comparePackedTags(dictMatchIndexAndTagL, dictHashAndTagL);
+         int const dictTagsMatchS = ZSTD_comparePackedTags(dictMatchIndexAndTagS, dictHashAndTagS);
+-        U32 const curr = (U32)(ip-base);
++        U32 const curr = ZSTD_wIdx(ip, base, baseAdj);
+         U32 const matchIndexL = hashLong[h2];
+         U32 matchIndexS = hashSmall[h];
+-        const BYTE* matchLong = base + matchIndexL;
+-        const BYTE* match = base + matchIndexS;
++        const BYTE* matchLong = ZSTD_wPtr(base, matchIndexL, baseAdj);
++        const BYTE* match = ZSTD_wPtr(base, matchIndexS, baseAdj);
+         const U32 repIndex = curr + 1 - offset_1;
+         const BYTE* repMatch = (repIndex < prefixLowestIndex) ?
+-                               dictBase + (repIndex - dictIndexDelta) :
+-                               base + repIndex;
++                               ZSTD_wPtr(dictBase, repIndex - dictIndexDelta, dictBaseAdj) :
++                               ZSTD_wPtr(base, repIndex, baseAdj);
+         hashLong[h2] = hashSmall[h] = curr;   /* update hash tables */
+ 
+         /* check repcode */
+@@ -422,7 +427,7 @@ size_t ZSTD_compressBlock_doubleFast_dictMatchState_generic(
+         } else if (dictTagsMatchL) {
+             /* check dictMatchState long match */
+             U32 const dictMatchIndexL = dictMatchIndexAndTagL >> ZSTD_SHORT_CACHE_TAG_BITS;
+-            const BYTE* dictMatchL = dictBase + dictMatchIndexL;
++            const BYTE* dictMatchL = ZSTD_wPtr(dictBase, dictMatchIndexL, dictBaseAdj);
+             assert(dictMatchL < dictEnd);
+ 
+             if (dictMatchL > dictStart && MEM_read64(dictMatchL) == MEM_read64(ip)) {
+@@ -440,7 +445,7 @@ size_t ZSTD_compressBlock_doubleFast_dictMatchState_generic(
+         } else if (dictTagsMatchS) {
+             /* check dictMatchState short match */
+             U32 const dictMatchIndexS = dictMatchIndexAndTagS >> ZSTD_SHORT_CACHE_TAG_BITS;
+-            match = dictBase + dictMatchIndexS;
++            match = ZSTD_wPtr(dictBase, dictMatchIndexS, dictBaseAdj);
+             matchIndexS = dictMatchIndexS + dictIndexDelta;
+ 
+             if (match > dictStart && MEM_read32(match) == MEM_read32(ip)) {
+@@ -459,7 +464,7 @@ _search_next_long:
+             U32 const matchIndexL3 = hashLong[hl3];
+             U32 const dictMatchIndexAndTagL3 = dictHashLong[dictHashAndTagL3 >> ZSTD_SHORT_CACHE_TAG_BITS];
+             int const dictTagsMatchL3 = ZSTD_comparePackedTags(dictMatchIndexAndTagL3, dictHashAndTagL3);
+-            const BYTE* matchL3 = base + matchIndexL3;
++            const BYTE* matchL3 = ZSTD_wPtr(base, matchIndexL3, baseAdj);
+             hashLong[hl3] = curr + 1;
+ 
+             /* check prefix long +1 match */
+@@ -472,7 +477,7 @@ _search_next_long:
+             } else if (dictTagsMatchL3) {
+                 /* check dict long +1 match */
+                 U32 const dictMatchIndexL3 = dictMatchIndexAndTagL3 >> ZSTD_SHORT_CACHE_TAG_BITS;
+-                const BYTE* dictMatchL3 = dictBase + dictMatchIndexL3;
++                const BYTE* dictMatchL3 = ZSTD_wPtr(dictBase, dictMatchIndexL3, dictBaseAdj);
+                 assert(dictMatchL3 < dictEnd);
+                 if (dictMatchL3 > dictStart && MEM_read64(dictMatchL3) == MEM_read64(ip+1)) {
+                     mLength = ZSTD_count_2segments(ip+1+8, dictMatchL3+8, iend, dictEnd, prefixLowest) + 8;
+@@ -508,19 +513,19 @@ _match_stored:
+             /* Complementary insertion */
+             /* done after iLimit test, as candidates could be > iend-8 */
+             {   U32 const indexToInsert = curr+2;
+-                hashLong[ZSTD_hashPtr(base+indexToInsert, hBitsL, 8)] = indexToInsert;
+-                hashLong[ZSTD_hashPtr(ip-2, hBitsL, 8)] = (U32)(ip-2-base);
+-                hashSmall[ZSTD_hashPtr(base+indexToInsert, hBitsS, mls)] = indexToInsert;
+-                hashSmall[ZSTD_hashPtr(ip-1, hBitsS, mls)] = (U32)(ip-1-base);
++                hashLong[ZSTD_hashPtr(ZSTD_wPtr(base, indexToInsert, baseAdj), hBitsL, 8)] = indexToInsert;
++                hashLong[ZSTD_hashPtr(ip-2, hBitsL, 8)] = ZSTD_wIdx(ip-2, base, baseAdj);
++                hashSmall[ZSTD_hashPtr(ZSTD_wPtr(base, indexToInsert, baseAdj), hBitsS, mls)] = indexToInsert;
++                hashSmall[ZSTD_hashPtr(ip-1, hBitsS, mls)] = ZSTD_wIdx(ip-1, base, baseAdj);
+             }
+ 
+             /* check immediate repcode */
+             while (ip <= ilimit) {
+-                U32 const current2 = (U32)(ip-base);
++                U32 const current2 = ZSTD_wIdx(ip, base, baseAdj);
+                 U32 const repIndex2 = current2 - offset_2;
+                 const BYTE* repMatch2 = repIndex2 < prefixLowestIndex ?
+-                        dictBase + repIndex2 - dictIndexDelta :
+-                        base + repIndex2;
++                        ZSTD_wPtr(dictBase, repIndex2 - dictIndexDelta, dictBaseAdj) :
++                        ZSTD_wPtr(base, repIndex2, baseAdj);
+                 if ( (ZSTD_index_overlap_check(prefixLowestIndex, repIndex2))
+                    && (MEM_read32(repMatch2) == MEM_read32(ip)) ) {
+                     const BYTE* const repEnd2 = repIndex2 < prefixLowestIndex ? dictEnd : iend;
+@@ -623,15 +628,17 @@ size_t ZSTD_compressBlock_doubleFast_extDict_generic(
+     const BYTE* const iend = istart + srcSize;
+     const BYTE* const ilimit = iend - 8;
+     const BYTE* const base = ms->window.base;
+-    const U32   endIndex = (U32)((size_t)(istart - base) + srcSize);
++    U32 const baseAdj = ZSTD_W_BASEADJ(ms->window);
++    U32 const dictBaseAdj = ZSTD_W_DICTADJ(ms->window);
++    const U32   endIndex = (U32)((size_t)ZSTD_wIdx(istart, base, baseAdj) + srcSize);
+     const U32   lowLimit = ZSTD_getLowestMatchIndex(ms, endIndex, cParams->windowLog);
+     const U32   dictStartIndex = lowLimit;
+     const U32   dictLimit = ms->window.dictLimit;
+     const U32   prefixStartIndex = (dictLimit > lowLimit) ? dictLimit : lowLimit;
+-    const BYTE* const prefixStart = base + prefixStartIndex;
++    const BYTE* const prefixStart = ZSTD_wPtr(base, prefixStartIndex, baseAdj);
+     const BYTE* const dictBase = ms->window.dictBase;
+-    const BYTE* const dictStart = dictBase + dictStartIndex;
+-    const BYTE* const dictEnd = dictBase + prefixStartIndex;
++    const BYTE* const dictStart = ZSTD_wPtr(dictBase, dictStartIndex, dictBaseAdj);
++    const BYTE* const dictEnd = ZSTD_wPtr(dictBase, prefixStartIndex, dictBaseAdj);
+     U32 offset_1=rep[0], offset_2=rep[1];
+ 
+     DEBUGLOG(5, "ZSTD_compressBlock_doubleFast_extDict_generic (srcSize=%zu)", srcSize);
+@@ -645,17 +652,20 @@ size_t ZSTD_compressBlock_doubleFast_extDict_generic(
+         const size_t hSmall = ZSTD_hashPtr(ip, hBitsS, mls);
+         const U32 matchIndex = hashSmall[hSmall];
+         const BYTE* const matchBase = matchIndex < prefixStartIndex ? dictBase : base;
+-        const BYTE* match = matchBase + matchIndex;
++        U32 const matchBaseAdj = matchIndex < prefixStartIndex ? dictBaseAdj : baseAdj;
++        const BYTE* match = ZSTD_wPtr(matchBase, matchIndex, matchBaseAdj);
+ 
+         const size_t hLong = ZSTD_hashPtr(ip, hBitsL, 8);
+         const U32 matchLongIndex = hashLong[hLong];
+         const BYTE* const matchLongBase = matchLongIndex < prefixStartIndex ? dictBase : base;
+-        const BYTE* matchLong = matchLongBase + matchLongIndex;
++        U32 const matchLongBaseAdj = matchLongIndex < prefixStartIndex ? dictBaseAdj : baseAdj;
++        const BYTE* matchLong = ZSTD_wPtr(matchLongBase, matchLongIndex, matchLongBaseAdj);
+ 
+-        const U32 curr = (U32)(ip-base);
++        const U32 curr = ZSTD_wIdx(ip, base, baseAdj);
+         const U32 repIndex = curr + 1 - offset_1;   /* offset_1 expected <= curr +1 */
+         const BYTE* const repBase = repIndex < prefixStartIndex ? dictBase : base;
+-        const BYTE* const repMatch = repBase + repIndex;
++        U32 const repBaseAdj = repIndex < prefixStartIndex ? dictBaseAdj : baseAdj;
++        const BYTE* const repMatch = ZSTD_wPtr(repBase, repIndex, repBaseAdj);
+         size_t mLength;
+         hashSmall[hSmall] = hashLong[hLong] = curr;   /* update hash table */
+ 
+@@ -682,7 +692,8 @@ size_t ZSTD_compressBlock_doubleFast_extDict_generic(
+                 size_t const h3 = ZSTD_hashPtr(ip+1, hBitsL, 8);
+                 U32 const matchIndex3 = hashLong[h3];
+                 const BYTE* const match3Base = matchIndex3 < prefixStartIndex ? dictBase : base;
+-                const BYTE* match3 = match3Base + matchIndex3;
++                U32 const match3BaseAdj = matchIndex3 < prefixStartIndex ? dictBaseAdj : baseAdj;
++                const BYTE* match3 = ZSTD_wPtr(match3Base, matchIndex3, match3BaseAdj);
+                 U32 offset;
+                 hashLong[h3] = curr + 1;
+                 if ( (matchIndex3 > dictStartIndex) && (MEM_read64(match3) == MEM_read64(ip+1)) ) {
+@@ -716,17 +727,17 @@ size_t ZSTD_compressBlock_doubleFast_extDict_generic(
+             /* Complementary insertion */
+             /* done after iLimit test, as candidates could be > iend-8 */
+             {   U32 const indexToInsert = curr+2;
+-                hashLong[ZSTD_hashPtr(base+indexToInsert, hBitsL, 8)] = indexToInsert;
+-                hashLong[ZSTD_hashPtr(ip-2, hBitsL, 8)] = (U32)(ip-2-base);
+-                hashSmall[ZSTD_hashPtr(base+indexToInsert, hBitsS, mls)] = indexToInsert;
+-                hashSmall[ZSTD_hashPtr(ip-1, hBitsS, mls)] = (U32)(ip-1-base);
++                hashLong[ZSTD_hashPtr(ZSTD_wPtr(base, indexToInsert, baseAdj), hBitsL, 8)] = indexToInsert;
++                hashLong[ZSTD_hashPtr(ip-2, hBitsL, 8)] = ZSTD_wIdx(ip-2, base, baseAdj);
++                hashSmall[ZSTD_hashPtr(ZSTD_wPtr(base, indexToInsert, baseAdj), hBitsS, mls)] = indexToInsert;
++                hashSmall[ZSTD_hashPtr(ip-1, hBitsS, mls)] = ZSTD_wIdx(ip-1, base, baseAdj);
+             }
+ 
+             /* check immediate repcode */
+             while (ip <= ilimit) {
+-                U32 const current2 = (U32)(ip-base);
++                U32 const current2 = ZSTD_wIdx(ip, base, baseAdj);
+                 U32 const repIndex2 = current2 - offset_2;
+-                const BYTE* repMatch2 = repIndex2 < prefixStartIndex ? dictBase + repIndex2 : base + repIndex2;
++                const BYTE* repMatch2 = repIndex2 < prefixStartIndex ? ZSTD_wPtr(dictBase, repIndex2, dictBaseAdj) : ZSTD_wPtr(base, repIndex2, baseAdj);
+                 if ( ((ZSTD_index_overlap_check(prefixStartIndex, repIndex2))
+                     & (offset_2 <= current2 - dictStartIndex))
+                   && (MEM_read32(repMatch2) == MEM_read32(ip)) ) {
+diff --git a/lib/compress/zstd_fast.c b/lib/compress/zstd_fast.c
+index ee25bcbac..5ededdd63 100644
+--- a/lib/compress/zstd_fast.c
++++ b/lib/compress/zstd_fast.c
+@@ -22,7 +22,8 @@ void ZSTD_fillHashTableForCDict(ZSTD_MatchState_t* ms,
+     U32  const hBits = cParams->hashLog + ZSTD_SHORT_CACHE_TAG_BITS;
+     U32  const mls = cParams->minMatch;
+     const BYTE* const base = ms->window.base;
+-    const BYTE* ip = base + ms->nextToUpdate;
++    U32 const baseAdj = ZSTD_W_BASEADJ(ms->window);
++    const BYTE* ip = ZSTD_wPtr(base, ms->nextToUpdate, baseAdj);
+     const BYTE* const iend = ((const BYTE*)end) - HASH_READ_SIZE;
+     const U32 fastHashFillStep = 3;
+ 
+@@ -34,7 +35,7 @@ void ZSTD_fillHashTableForCDict(ZSTD_MatchState_t* ms,
+      * Insert the other positions if their hash entry is empty.
+      */
+     for ( ; ip + fastHashFillStep < iend + 2; ip += fastHashFillStep) {
+-        U32 const curr = (U32)(ip - base);
++        U32 const curr = ZSTD_wIdx(ip, base, baseAdj);
+         {   size_t const hashAndTag = ZSTD_hashPtr(ip, hBits, mls);
+             ZSTD_writeTaggedIndex(hashTable, hashAndTag, curr);   }
+ 
+@@ -59,7 +60,8 @@ void ZSTD_fillHashTableForCCtx(ZSTD_MatchState_t* ms,
+     U32  const hBits = cParams->hashLog;
+     U32  const mls = cParams->minMatch;
+     const BYTE* const base = ms->window.base;
+-    const BYTE* ip = base + ms->nextToUpdate;
++    U32 const baseAdj = ZSTD_W_BASEADJ(ms->window);
++    const BYTE* ip = ZSTD_wPtr(base, ms->nextToUpdate, baseAdj);
+     const BYTE* const iend = ((const BYTE*)end) - HASH_READ_SIZE;
+     const U32 fastHashFillStep = 3;
+ 
+@@ -71,7 +73,7 @@ void ZSTD_fillHashTableForCCtx(ZSTD_MatchState_t* ms,
+      * Insert the other positions if their hash entry is empty.
+      */
+     for ( ; ip + fastHashFillStep < iend + 2; ip += fastHashFillStep) {
+-        U32 const curr = (U32)(ip - base);
++        U32 const curr = ZSTD_wIdx(ip, base, baseAdj);
+         size_t const hash0 = ZSTD_hashPtr(ip, hBits, mls);
+         hashTable[hash0] = curr;
+         if (dtlm == ZSTD_dtlm_fast) continue;
+@@ -199,10 +201,11 @@ size_t ZSTD_compressBlock_fast_noDict_generic(
+     U32 const hlog = cParams->hashLog;
+     size_t const stepSize = cParams->targetLength + !(cParams->targetLength) + 1; /* min 2 */
+     const BYTE* const base = ms->window.base;
++    U32 const baseAdj = ZSTD_W_BASEADJ(ms->window);
+     const BYTE* const istart = (const BYTE*)src;
+-    const U32   endIndex = (U32)((size_t)(istart - base) + srcSize);
++    const U32   endIndex = (U32)((size_t)ZSTD_wIdx(istart, base, baseAdj) + srcSize);
+     const U32   prefixStartIndex = ZSTD_getLowestPrefixIndex(ms, endIndex, cParams->windowLog);
+-    const BYTE* const prefixStart = base + prefixStartIndex;
++    const BYTE* const prefixStart = ZSTD_wPtr(base, prefixStartIndex, baseAdj);
+     const BYTE* const iend = istart + srcSize;
+     const BYTE* const ilimit = iend - HASH_READ_SIZE;
+ 
+@@ -236,7 +239,7 @@ size_t ZSTD_compressBlock_fast_noDict_generic(
+ 
+     DEBUGLOG(5, "ZSTD_compressBlock_fast_generic");
+     ip0 += (ip0 == prefixStart);
+-    {   U32 const curr = (U32)(ip0 - base);
++    {   U32 const curr = ZSTD_wIdx(ip0, base, baseAdj);
+         U32 const windowLow = ZSTD_getLowestPrefixIndex(ms, curr, cParams->windowLog);
+         U32 const maxRep = curr - windowLow;
+         if (rep_offset2 > maxRep) offsetSaved2 = rep_offset2, rep_offset2 = 0;
+@@ -268,7 +271,7 @@ _start: /* Requires: ip0 */
+         const U32 rval = MEM_read32(ip2 - rep_offset1);
+ 
+         /* write back hash table entry */
+-        current0 = (U32)(ip0 - base);
++        current0 = ZSTD_wIdx(ip0, base, baseAdj);
+         hashTable[hash0] = current0;
+ 
+         /* check repcode at ip[2] */
+@@ -284,16 +287,16 @@ _start: /* Requires: ip0 */
+             /* Write next hash table entry: it's already calculated.
+              * This write is known to be safe because ip1 is before the
+              * repcode (ip2). */
+-            hashTable[hash1] = (U32)(ip1 - base);
++            hashTable[hash1] = ZSTD_wIdx(ip1, base, baseAdj);
+ 
+             goto _match;
+         }
+ 
+-         if (matchFound(ip0, base + matchIdx, matchIdx, prefixStartIndex)) {
++         if (matchFound(ip0, ZSTD_wPtr(base, matchIdx, baseAdj), matchIdx, prefixStartIndex)) {
+             /* Write next hash table entry (it's already calculated).
+             * This write is known to be safe because the ip1 == ip0 + 1,
+             * so searching will resume after ip1 */
+-            hashTable[hash1] = (U32)(ip1 - base);
++            hashTable[hash1] = ZSTD_wIdx(ip1, base, baseAdj);
+ 
+             goto _offset;
+         }
+@@ -311,16 +314,16 @@ _start: /* Requires: ip0 */
+         ip2 = ip3;
+ 
+         /* write back hash table entry */
+-        current0 = (U32)(ip0 - base);
++        current0 = ZSTD_wIdx(ip0, base, baseAdj);
+         hashTable[hash0] = current0;
+ 
+-         if (matchFound(ip0, base + matchIdx, matchIdx, prefixStartIndex)) {
++         if (matchFound(ip0, ZSTD_wPtr(base, matchIdx, baseAdj), matchIdx, prefixStartIndex)) {
+             /* Write next hash table entry, since it's already calculated */
+             if (step <= 4) {
+                 /* Avoid writing an index if it's >= position where search will resume.
+                 * The minimum possible match has length 4, so search can resume at ip0 + 4.
+                 */
+-                hashTable[hash1] = (U32)(ip1 - base);
++                hashTable[hash1] = ZSTD_wIdx(ip1, base, baseAdj);
+             }
+             goto _offset;
+         }
+@@ -377,7 +380,7 @@ _cleanup:
+ _offset: /* Requires: ip0, idx */
+ 
+     /* Compute the offset code. */
+-    match0 = base + matchIdx;
++    match0 = ZSTD_wPtr(base, matchIdx, baseAdj);
+     rep_offset2 = rep_offset1;
+     rep_offset1 = (U32)(ip0-match0);
+     offcode = OFFSET_TO_OFFBASE(rep_offset1);
+@@ -403,16 +406,16 @@ _match: /* Requires: ip0, match0, offcode */
+     /* Fill table and check for immediate repcode. */
+     if (ip0 <= ilimit) {
+         /* Fill Table */
+-        assert(base+current0+2 > istart);  /* check base overflow */
+-        hashTable[ZSTD_hashPtr(base+current0+2, hlog, mls)] = current0+2;  /* here because current+2 could be > iend-8 */
+-        hashTable[ZSTD_hashPtr(ip0-2, hlog, mls)] = (U32)(ip0-2-base);
++        assert(ZSTD_wPtr(base, current0+2, baseAdj) > istart);  /* check base overflow */
++        hashTable[ZSTD_hashPtr(ZSTD_wPtr(base, current0+2, baseAdj), hlog, mls)] = current0+2;  /* here because current+2 could be > iend-8 */
++        hashTable[ZSTD_hashPtr(ip0-2, hlog, mls)] = ZSTD_wIdx(ip0-2, base, baseAdj);
+ 
+         if (rep_offset2 > 0) { /* rep_offset2==0 means rep_offset2 is invalidated */
+             while ( (ip0 <= ilimit) && (MEM_read32(ip0) == MEM_read32(ip0 - rep_offset2)) ) {
+                 /* store sequence */
+                 size_t const rLength = ZSTD_count(ip0+4, ip0+4-rep_offset2, iend) + 4;
+                 { U32 const tmpOff = rep_offset2; rep_offset2 = rep_offset1; rep_offset1 = tmpOff; } /* swap rep_offset2 <=> rep_offset1 */
+-                hashTable[ZSTD_hashPtr(ip0, hlog, mls)] = (U32)(ip0-base);
++                hashTable[ZSTD_hashPtr(ip0, hlog, mls)] = ZSTD_wIdx(ip0, base, baseAdj);
+                 ip0 += rLength;
+                 ZSTD_storeSeq(seqStore, 0 /*litLen*/, anchor, iend, REPCODE1_TO_OFFBASE, rLength);
+                 anchor = ip0;
+@@ -490,12 +493,13 @@ size_t ZSTD_compressBlock_fast_dictMatchState_generic(
+     /* support stepSize of 0 */
+     U32 const stepSize = cParams->targetLength + !(cParams->targetLength);
+     const BYTE* const base = ms->window.base;
++    U32 const baseAdj = ZSTD_W_BASEADJ(ms->window);
+     const BYTE* const istart = (const BYTE*)src;
+     const BYTE* ip0 = istart;
+     const BYTE* ip1 = ip0 + stepSize; /* we assert below that stepSize >= 1 */
+     const BYTE* anchor = istart;
+     const U32   prefixStartIndex = ms->window.dictLimit;
+-    const BYTE* const prefixStart = base + prefixStartIndex;
++    const BYTE* const prefixStart = ZSTD_wPtr(base, prefixStartIndex, baseAdj);
+     const BYTE* const iend = istart + srcSize;
+     const BYTE* const ilimit = iend - HASH_READ_SIZE;
+     U32 offset_1=rep[0], offset_2=rep[1];
+@@ -505,16 +509,17 @@ size_t ZSTD_compressBlock_fast_dictMatchState_generic(
+     const U32* const dictHashTable = dms->hashTable;
+     const U32 dictStartIndex       = dms->window.dictLimit;
+     const BYTE* const dictBase     = dms->window.base;
+-    const BYTE* const dictStart    = dictBase + dictStartIndex;
++    U32 const dictBaseAdj          = ZSTD_W_BASEADJ(dms->window);
++    const BYTE* const dictStart    = ZSTD_wPtr(dictBase, dictStartIndex, dictBaseAdj);
+     const BYTE* const dictEnd      = dms->window.nextSrc;
+-    const U32 dictIndexDelta       = prefixStartIndex - (U32)(dictEnd - dictBase);
++    const U32 dictIndexDelta       = prefixStartIndex - ZSTD_wIdx(dictEnd, dictBase, dictBaseAdj);
+     const U32 dictAndPrefixLength  = (U32)(istart - prefixStart + dictEnd - dictStart);
+     const U32 dictHBits            = dictCParams->hashLog + ZSTD_SHORT_CACHE_TAG_BITS;
+ 
+     /* if a dictionary is still attached, it necessarily means that
+      * it is within window size. So we just check it. */
+     const U32 maxDistance = 1U << cParams->windowLog;
+-    const U32 endIndex = (U32)((size_t)(istart - base) + srcSize);
++    const U32 endIndex = (U32)((size_t)ZSTD_wIdx(istart, base, baseAdj) + srcSize);
+     assert(endIndex - prefixStartIndex <= maxDistance);
+     (void)maxDistance; (void)endIndex;   /* these variables are not used when assert() is disabled */
+ 
+@@ -522,7 +527,7 @@ size_t ZSTD_compressBlock_fast_dictMatchState_generic(
+ 
+     /* ensure there will be no underflow
+      * when translating a dict index into a local index */
+-    assert(prefixStartIndex >= (U32)(dictEnd - dictBase));
++    assert(prefixStartIndex >= ZSTD_wIdx(dictEnd, dictBase, dictBaseAdj));
+ 
+     if (ms->prefetchCDictTables) {
+         size_t const hashTableBytes = (((size_t)1) << dictCParams->hashLog) * sizeof(U32);
+@@ -548,18 +553,18 @@ size_t ZSTD_compressBlock_fast_dictMatchState_generic(
+         int dictTagsMatch = ZSTD_comparePackedTags(dictMatchIndexAndTag, dictHashAndTag0);
+ 
+         U32 matchIndex = hashTable[hash0];
+-        U32 curr = (U32)(ip0 - base);
++        U32 curr = ZSTD_wIdx(ip0, base, baseAdj);
+         size_t step = stepSize;
+         const size_t kStepIncr = 1 << kSearchStrength;
+         const BYTE* nextStep = ip0 + kStepIncr;
+ 
+         /* Inner search loop */
+         while (1) {
+-            const BYTE* match = base + matchIndex;
++            const BYTE* match = ZSTD_wPtr(base, matchIndex, baseAdj);
+             const U32 repIndex = curr + 1 - offset_1;
+             const BYTE* repMatch = (repIndex < prefixStartIndex) ?
+-                                   dictBase + (repIndex - dictIndexDelta) :
+-                                   base + repIndex;
++                                   ZSTD_wPtr(dictBase, repIndex - dictIndexDelta, dictBaseAdj) :
++                                   ZSTD_wPtr(base, repIndex, baseAdj);
+             const size_t hash1 = ZSTD_hashPtr(ip1, hlog, mls);
+             size_t const dictHashAndTag1 = ZSTD_hashPtr(ip1, dictHBits, mls);
+             hashTable[hash0] = curr;   /* update hash table */
+@@ -576,7 +581,7 @@ size_t ZSTD_compressBlock_fast_dictMatchState_generic(
+             if (dictTagsMatch) {
+                 /* Found a possible dict match */
+                 const U32 dictMatchIndex = dictMatchIndexAndTag >> ZSTD_SHORT_CACHE_TAG_BITS;
+-                const BYTE* dictMatch = dictBase + dictMatchIndex;
++                const BYTE* dictMatch = ZSTD_wPtr(dictBase, dictMatchIndex, dictBaseAdj);
+                 if (dictMatchIndex > dictStartIndex &&
+                     MEM_read32(dictMatch) == MEM_read32(ip0)) {
+                     /* To replicate extDict parse behavior, we only use dict matches when the normal matchIndex is invalid */
+@@ -626,7 +631,7 @@ size_t ZSTD_compressBlock_fast_dictMatchState_generic(
+             ip1 = ip1 + step;
+             if (ip1 > ilimit) goto _cleanup;
+ 
+-            curr = (U32)(ip0 - base);
++            curr = ZSTD_wIdx(ip0, base, baseAdj);
+             hash0 = hash1;
+         }   /* end inner search loop */
+ 
+@@ -637,17 +642,17 @@ size_t ZSTD_compressBlock_fast_dictMatchState_generic(
+ 
+         if (ip0 <= ilimit) {
+             /* Fill Table */
+-            assert(base+curr+2 > istart);  /* check base overflow */
+-            hashTable[ZSTD_hashPtr(base+curr+2, hlog, mls)] = curr+2;  /* here because curr+2 could be > iend-8 */
+-            hashTable[ZSTD_hashPtr(ip0-2, hlog, mls)] = (U32)(ip0-2-base);
++            assert(ZSTD_wPtr(base, curr+2, baseAdj) > istart);  /* check base overflow */
++            hashTable[ZSTD_hashPtr(ZSTD_wPtr(base, curr+2, baseAdj), hlog, mls)] = curr+2;  /* here because curr+2 could be > iend-8 */
++            hashTable[ZSTD_hashPtr(ip0-2, hlog, mls)] = ZSTD_wIdx(ip0-2, base, baseAdj);
+ 
+             /* check immediate repcode */
+             while (ip0 <= ilimit) {
+-                U32 const current2 = (U32)(ip0-base);
++                U32 const current2 = ZSTD_wIdx(ip0, base, baseAdj);
+                 U32 const repIndex2 = current2 - offset_2;
+                 const BYTE* repMatch2 = repIndex2 < prefixStartIndex ?
+-                        dictBase - dictIndexDelta + repIndex2 :
+-                        base + repIndex2;
++                        ZSTD_wPtr(dictBase, repIndex2 - dictIndexDelta, dictBaseAdj) :
++                        ZSTD_wPtr(base, repIndex2, baseAdj);
+                 if ( (ZSTD_index_overlap_check(prefixStartIndex, repIndex2))
+                    && (MEM_read32(repMatch2) == MEM_read32(ip0))) {
+                     const BYTE* const repEnd2 = repIndex2 < prefixStartIndex ? dictEnd : iend;
+@@ -716,17 +721,19 @@ size_t ZSTD_compressBlock_fast_extDict_generic(
+     /* support stepSize of 0 */
+     size_t const stepSize = cParams->targetLength + !(cParams->targetLength) + 1;
+     const BYTE* const base = ms->window.base;
++    U32 const baseAdj = ZSTD_W_BASEADJ(ms->window);
++    U32 const dictBaseAdj = ZSTD_W_DICTADJ(ms->window);
+     const BYTE* const dictBase = ms->window.dictBase;
+     const BYTE* const istart = (const BYTE*)src;
+     const BYTE* anchor = istart;
+-    const U32   endIndex = (U32)((size_t)(istart - base) + srcSize);
++    const U32   endIndex = (U32)((size_t)ZSTD_wIdx(istart, base, baseAdj) + srcSize);
+     const U32   lowLimit = ZSTD_getLowestMatchIndex(ms, endIndex, cParams->windowLog);
+     const U32   dictStartIndex = lowLimit;
+-    const BYTE* const dictStart = dictBase + dictStartIndex;
++    const BYTE* const dictStart = ZSTD_wPtr(dictBase, dictStartIndex, dictBaseAdj);
+     const U32   dictLimit = ms->window.dictLimit;
+     const U32   prefixStartIndex = dictLimit < lowLimit ? lowLimit : dictLimit;
+-    const BYTE* const prefixStart = base + prefixStartIndex;
+-    const BYTE* const dictEnd = dictBase + prefixStartIndex;
++    const BYTE* const prefixStart = ZSTD_wPtr(base, prefixStartIndex, baseAdj);
++    const BYTE* const dictEnd = ZSTD_wPtr(dictBase, prefixStartIndex, dictBaseAdj);
+     const BYTE* const iend = istart + srcSize;
+     const BYTE* const ilimit = iend - 8;
+     U32 offset_1=rep[0], offset_2=rep[1];
+@@ -743,6 +750,7 @@ size_t ZSTD_compressBlock_fast_extDict_generic(
+     size_t hash1; /* hash for ip1 */
+     U32 idx; /* match idx for ip0 */
+     const BYTE* idxBase; /* base pointer for idx */
++    U32 idxBaseAdj; /* AP21: index adjustment matching idxBase (base vs dictBase) */
+ 
+     U32 offcode;
+     const BYTE* match0;
+@@ -761,7 +769,7 @@ size_t ZSTD_compressBlock_fast_extDict_generic(
+     if (prefixStartIndex == dictStartIndex)
+         return ZSTD_compressBlock_fast(ms, seqStore, rep, src, srcSize);
+ 
+-    {   U32 const curr = (U32)(ip0 - base);
++    {   U32 const curr = ZSTD_wIdx(ip0, base, baseAdj);
+         U32 const maxRep = curr - dictStartIndex;
+         if (offset_2 >= maxRep) offsetSaved2 = offset_2, offset_2 = 0;
+         if (offset_1 >= maxRep) offsetSaved1 = offset_1, offset_1 = 0;
+@@ -787,28 +795,30 @@ _start: /* Requires: ip0 */
+ 
+     idx = hashTable[hash0];
+     idxBase = idx < prefixStartIndex ? dictBase : base;
++    idxBaseAdj = idx < prefixStartIndex ? dictBaseAdj : baseAdj;
+ 
+     do {
+         {   /* load repcode match for ip[2] */
+-            U32 const current2 = (U32)(ip2 - base);
++            U32 const current2 = ZSTD_wIdx(ip2, base, baseAdj);
+             U32 const repIndex = current2 - offset_1;
+             const BYTE* const repBase = repIndex < prefixStartIndex ? dictBase : base;
++            U32 const repBaseAdj = repIndex < prefixStartIndex ? dictBaseAdj : baseAdj;
+             U32 rval;
+             if ( ((U32)(prefixStartIndex - repIndex) >= 4) /* intentional underflow */
+                  & (offset_1 > 0) ) {
+-                rval = MEM_read32(repBase + repIndex);
++                rval = MEM_read32(ZSTD_wPtr(repBase, repIndex, repBaseAdj));
+             } else {
+                 rval = MEM_read32(ip2) ^ 1; /* guaranteed to not match. */
+             }
+ 
+             /* write back hash table entry */
+-            current0 = (U32)(ip0 - base);
++            current0 = ZSTD_wIdx(ip0, base, baseAdj);
+             hashTable[hash0] = current0;
+ 
+             /* check repcode at ip[2] */
+             if (MEM_read32(ip2) == rval) {
+                 ip0 = ip2;
+-                match0 = repBase + repIndex;
++                match0 = ZSTD_wPtr(repBase, repIndex, repBaseAdj);
+                 matchEnd = repIndex < prefixStartIndex ? dictEnd : iend;
+                 assert((match0 != prefixStart) & (match0 != dictStart));
+                 mLength = ip0[-1] == match0[-1];
+@@ -821,7 +831,7 @@ _start: /* Requires: ip0 */
+ 
+         {   /* load match for ip[0] */
+             U32 const mval = idx >= dictStartIndex ?
+-                    MEM_read32(idxBase + idx) :
++                    MEM_read32(ZSTD_wPtr(idxBase, idx, idxBaseAdj)) :
+                     MEM_read32(ip0) ^ 1; /* guaranteed not to match */
+ 
+             /* check match at ip[0] */
+@@ -833,6 +843,7 @@ _start: /* Requires: ip0 */
+         /* lookup ip[1] */
+         idx = hashTable[hash1];
+         idxBase = idx < prefixStartIndex ? dictBase : base;
++        idxBaseAdj = idx < prefixStartIndex ? dictBaseAdj : baseAdj;
+ 
+         /* hash ip[2] */
+         hash0 = hash1;
+@@ -844,12 +855,12 @@ _start: /* Requires: ip0 */
+         ip2 = ip3;
+ 
+         /* write back hash table entry */
+-        current0 = (U32)(ip0 - base);
++        current0 = ZSTD_wIdx(ip0, base, baseAdj);
+         hashTable[hash0] = current0;
+ 
+         {   /* load match for ip[0] */
+             U32 const mval = idx >= dictStartIndex ?
+-                    MEM_read32(idxBase + idx) :
++                    MEM_read32(ZSTD_wPtr(idxBase, idx, idxBaseAdj)) :
+                     MEM_read32(ip0) ^ 1; /* guaranteed not to match */
+ 
+             /* check match at ip[0] */
+@@ -861,6 +872,7 @@ _start: /* Requires: ip0 */
+         /* lookup ip[1] */
+         idx = hashTable[hash1];
+         idxBase = idx < prefixStartIndex ? dictBase : base;
++        idxBaseAdj = idx < prefixStartIndex ? dictBaseAdj : baseAdj;
+ 
+         /* hash ip[2] */
+         hash0 = hash1;
+@@ -903,7 +915,7 @@ _offset: /* Requires: ip0, idx, idxBase */
+     {   U32 const offset = current0 - idx;
+         const BYTE* const lowMatchPtr = idx < prefixStartIndex ? dictStart : prefixStart;
+         matchEnd = idx < prefixStartIndex ? dictEnd : iend;
+-        match0 = idxBase + idx;
++        match0 = ZSTD_wPtr(idxBase, idx, idxBaseAdj);
+         offset_2 = offset_1;
+         offset_1 = offset;
+         offcode = OFFSET_TO_OFFBASE(offset);
+@@ -929,26 +941,26 @@ _match: /* Requires: ip0, match0, offcode, matchEnd */
+ 
+     /* write next hash table entry */
+     if (ip1 < ip0) {
+-        hashTable[hash1] = (U32)(ip1 - base);
++        hashTable[hash1] = ZSTD_wIdx(ip1, base, baseAdj);
+     }
+ 
+     /* Fill table and check for immediate repcode. */
+     if (ip0 <= ilimit) {
+         /* Fill Table */
+-        assert(base+current0+2 > istart);  /* check base overflow */
+-        hashTable[ZSTD_hashPtr(base+current0+2, hlog, mls)] = current0+2;  /* here because current+2 could be > iend-8 */
+-        hashTable[ZSTD_hashPtr(ip0-2, hlog, mls)] = (U32)(ip0-2-base);
++        assert(ZSTD_wPtr(base, current0+2, baseAdj) > istart);  /* check base overflow */
++        hashTable[ZSTD_hashPtr(ZSTD_wPtr(base, current0+2, baseAdj), hlog, mls)] = current0+2;  /* here because current+2 could be > iend-8 */
++        hashTable[ZSTD_hashPtr(ip0-2, hlog, mls)] = ZSTD_wIdx(ip0-2, base, baseAdj);
+ 
+         while (ip0 <= ilimit) {
+-            U32 const repIndex2 = (U32)(ip0-base) - offset_2;
+-            const BYTE* const repMatch2 = repIndex2 < prefixStartIndex ? dictBase + repIndex2 : base + repIndex2;
++            U32 const repIndex2 = ZSTD_wIdx(ip0, base, baseAdj) - offset_2;
++            const BYTE* const repMatch2 = repIndex2 < prefixStartIndex ? ZSTD_wPtr(dictBase, repIndex2, dictBaseAdj) : ZSTD_wPtr(base, repIndex2, baseAdj);
+             if ( ((ZSTD_index_overlap_check(prefixStartIndex, repIndex2)) & (offset_2 > 0))
+                  && (MEM_read32(repMatch2) == MEM_read32(ip0)) ) {
+                 const BYTE* const repEnd2 = repIndex2 < prefixStartIndex ? dictEnd : iend;
+                 size_t const repLength2 = ZSTD_count_2segments(ip0+4, repMatch2+4, iend, repEnd2, prefixStart) + 4;
+                 { U32 const tmpOffset = offset_2; offset_2 = offset_1; offset_1 = tmpOffset; }  /* swap offset_2 <=> offset_1 */
+                 ZSTD_storeSeq(seqStore, 0 /*litlen*/, anchor, iend, REPCODE1_TO_OFFBASE, repLength2);
+-                hashTable[ZSTD_hashPtr(ip0, hlog, mls)] = (U32)(ip0-base);
++                hashTable[ZSTD_hashPtr(ip0, hlog, mls)] = ZSTD_wIdx(ip0, base, baseAdj);
+                 ip0 += repLength2;
+                 anchor = ip0;
+                 continue;
+diff --git a/lib/compress/zstd_lazy.c b/lib/compress/zstd_lazy.c
+index 272ebe0ec..3a12a7209 100644
+--- a/lib/compress/zstd_lazy.c
++++ b/lib/compress/zstd_lazy.c
+@@ -39,7 +39,8 @@ void ZSTD_updateDUBT(ZSTD_MatchState_t* ms,
+     U32  const btMask = (1 << btLog) - 1;
+ 
+     const BYTE* const base = ms->window.base;
+-    U32 const target = (U32)(ip - base);
++    U32 const baseAdj = ZSTD_W_BASEADJ(ms->window);
++    U32 const target = ZSTD_wIdx(ip, base, baseAdj);
+     U32 idx = ms->nextToUpdate;
+ 
+     if (idx != target)
+@@ -50,7 +51,7 @@ void ZSTD_updateDUBT(ZSTD_MatchState_t* ms,
+ 
+     assert(idx >= ms->window.dictLimit);   /* condition for valid base+idx */
+     for ( ; idx < target ; idx++) {
+-        size_t const h  = ZSTD_hashPtr(base + idx, hashLog, mls);   /* assumption : ip + 8 <= iend */
++        size_t const h  = ZSTD_hashPtr(ZSTD_wPtr(base, idx, baseAdj), hashLog, mls);   /* assumption : ip + 8 <= iend */
+         U32    const matchIndex = hashTable[h];
+ 
+         U32*   const nextCandidatePtr = bt + 2*(idx&btMask);
+@@ -82,12 +83,14 @@ void ZSTD_insertDUBT1(const ZSTD_MatchState_t* ms,
+     U32  const btMask = (1 << btLog) - 1;
+     size_t commonLengthSmaller=0, commonLengthLarger=0;
+     const BYTE* const base = ms->window.base;
++    U32 const baseAdj = ZSTD_W_BASEADJ(ms->window);
++    U32 const dictBaseAdj = ZSTD_W_DICTADJ(ms->window);
+     const BYTE* const dictBase = ms->window.dictBase;
+     const U32 dictLimit = ms->window.dictLimit;
+-    const BYTE* const ip = (curr>=dictLimit) ? base + curr : dictBase + curr;
+-    const BYTE* const iend = (curr>=dictLimit) ? inputEnd : dictBase + dictLimit;
+-    const BYTE* const dictEnd = dictBase + dictLimit;
+-    const BYTE* const prefixStart = base + dictLimit;
++    const BYTE* const ip = (curr>=dictLimit) ? ZSTD_wPtr(base, curr, baseAdj) : ZSTD_wPtr(dictBase, curr, dictBaseAdj);
++    const BYTE* const iend = (curr>=dictLimit) ? inputEnd : ZSTD_wPtr(dictBase, dictLimit, dictBaseAdj);
++    const BYTE* const dictEnd = ZSTD_wPtr(dictBase, dictLimit, dictBaseAdj);
++    const BYTE* const prefixStart = ZSTD_wPtr(base, dictLimit, baseAdj);
+     const BYTE* match;
+     U32* smallerPtr = bt + 2*(curr&btMask);
+     U32* largerPtr  = smallerPtr + 1;
+@@ -117,15 +120,18 @@ void ZSTD_insertDUBT1(const ZSTD_MatchState_t* ms,
+             const BYTE* const mBase = ( (dictMode != ZSTD_extDict)
+                                      || (matchIndex+matchLength >= dictLimit)) ?
+                                         base : dictBase;
++            U32 const mBaseAdj = ( (dictMode != ZSTD_extDict)
++                                     || (matchIndex+matchLength >= dictLimit)) ?
++                                        baseAdj : dictBaseAdj;
+             assert( (matchIndex+matchLength >= dictLimit)   /* might be wrong if extDict is incorrectly set to 0 */
+                  || (curr < dictLimit) );
+-            match = mBase + matchIndex;
++            match = ZSTD_wPtr(mBase, matchIndex, mBaseAdj);
+             matchLength += ZSTD_count(ip+matchLength, match+matchLength, iend);
+         } else {
+-            match = dictBase + matchIndex;
++            match = ZSTD_wPtr(dictBase, matchIndex, dictBaseAdj);
+             matchLength += ZSTD_count_2segments(ip+matchLength, match+matchLength, iend, dictEnd, prefixStart);
+             if (matchIndex+matchLength >= dictLimit)
+-                match = base + matchIndex;   /* preparation for next read of match[matchLength] */
++                match = ZSTD_wPtr(base, matchIndex, baseAdj);   /* preparation for next read of match[matchLength] */
+         }
+ 
+         DEBUGLOG(8, "ZSTD_insertDUBT1: comparing %u with %u : found %u common bytes ",
+@@ -178,11 +184,13 @@ size_t ZSTD_DUBT_findBetterDictMatch (
+     U32               dictMatchIndex = dictHashTable[h];
+ 
+     const BYTE* const base = ms->window.base;
+-    const BYTE* const prefixStart = base + ms->window.dictLimit;
+-    U32         const curr = (U32)(ip-base);
++    U32         const baseAdj = ZSTD_W_BASEADJ(ms->window);
++    const BYTE* const prefixStart = ZSTD_wPtr(base, ms->window.dictLimit, baseAdj);
++    U32         const curr = ZSTD_wIdx(ip, base, baseAdj);
+     const BYTE* const dictBase = dms->window.base;
++    U32         const dictBaseAdj = ZSTD_W_BASEADJ(dms->window);
+     const BYTE* const dictEnd = dms->window.nextSrc;
+-    U32         const dictHighLimit = (U32)(dms->window.nextSrc - dms->window.base);
++    U32         const dictHighLimit = ZSTD_wIdx(dms->window.nextSrc, dms->window.base, dictBaseAdj);
+     U32         const dictLowLimit = dms->window.lowLimit;
+     U32         const dictIndexDelta = ms->window.lowLimit - dictHighLimit;
+ 
+@@ -199,10 +207,10 @@ size_t ZSTD_DUBT_findBetterDictMatch (
+     for (; nbCompares && (dictMatchIndex > dictLowLimit); --nbCompares) {
+         U32* const nextPtr = dictBt + 2*(dictMatchIndex & btMask);
+         size_t matchLength = MIN(commonLengthSmaller, commonLengthLarger);   /* guaranteed minimum nb of common bytes */
+-        const BYTE* match = dictBase + dictMatchIndex;
++        const BYTE* match = ZSTD_wPtr(dictBase, dictMatchIndex, dictBaseAdj);
+         matchLength += ZSTD_count_2segments(ip+matchLength, match+matchLength, iend, dictEnd, prefixStart);
+         if (dictMatchIndex+matchLength >= dictHighLimit)
+-            match = base + dictMatchIndex + dictIndexDelta;   /* to prepare for next usage of match[matchLength] */
++            match = ZSTD_wPtr(base, dictMatchIndex + dictIndexDelta, baseAdj);   /* to prepare for next usage of match[matchLength] */
+ 
+         if (matchLength > bestLength) {
+             U32 matchIndex = dictMatchIndex + dictIndexDelta;
+@@ -253,7 +261,8 @@ size_t ZSTD_DUBT_findBestMatch(ZSTD_MatchState_t* ms,
+     U32          matchIndex  = hashTable[h];
+ 
+     const BYTE* const base = ms->window.base;
+-    U32    const curr = (U32)(ip-base);
++    U32    const baseAdj = ZSTD_W_BASEADJ(ms->window);
++    U32    const curr = ZSTD_wIdx(ip, base, baseAdj);
+     U32    const windowLow = ZSTD_getLowestMatchIndex(ms, curr, cParams->windowLog);
+ 
+     U32*   const bt = ms->chainTable;
+@@ -309,9 +318,10 @@ size_t ZSTD_DUBT_findBestMatch(ZSTD_MatchState_t* ms,
+     /* find longest match */
+     {   size_t commonLengthSmaller = 0, commonLengthLarger = 0;
+         const BYTE* const dictBase = ms->window.dictBase;
++        U32 const dictBaseAdj = ZSTD_W_DICTADJ(ms->window);
+         const U32 dictLimit = ms->window.dictLimit;
+-        const BYTE* const dictEnd = dictBase + dictLimit;
+-        const BYTE* const prefixStart = base + dictLimit;
++        const BYTE* const dictEnd = ZSTD_wPtr(dictBase, dictLimit, dictBaseAdj);
++        const BYTE* const prefixStart = ZSTD_wPtr(base, dictLimit, baseAdj);
+         U32* smallerPtr = bt + 2*(curr&btMask);
+         U32* largerPtr  = bt + 2*(curr&btMask) + 1;
+         U32 matchEndIdx = curr + 8 + 1;
+@@ -327,13 +337,13 @@ size_t ZSTD_DUBT_findBestMatch(ZSTD_MatchState_t* ms,
+             const BYTE* match;
+ 
+             if ((dictMode != ZSTD_extDict) || (matchIndex+matchLength >= dictLimit)) {
+-                match = base + matchIndex;
++                match = ZSTD_wPtr(base, matchIndex, baseAdj);
+                 matchLength += ZSTD_count(ip+matchLength, match+matchLength, iend);
+             } else {
+-                match = dictBase + matchIndex;
++                match = ZSTD_wPtr(dictBase, matchIndex, dictBaseAdj);
+                 matchLength += ZSTD_count_2segments(ip+matchLength, match+matchLength, iend, dictEnd, prefixStart);
+                 if (matchIndex+matchLength >= dictLimit)
+-                    match = base + matchIndex;   /* to prepare for next usage of match[matchLength] */
++                    match = ZSTD_wPtr(base, matchIndex, baseAdj);   /* to prepare for next usage of match[matchLength] */
+             }
+ 
+             if (matchLength > bestLength) {
+@@ -399,7 +409,7 @@ size_t ZSTD_BtFindBestMatch( ZSTD_MatchState_t* ms,
+                 const ZSTD_dictMode_e dictMode)
+ {
+     DEBUGLOG(7, "ZSTD_BtFindBestMatch");
+-    if (ip < ms->window.base + ms->nextToUpdate) return 0;   /* skipped area */
++    if (ip < ZSTD_wPtr(ms->window.base, ms->nextToUpdate, ZSTD_W_BASEADJ(ms->window))) return 0;   /* skipped area */
+     ZSTD_updateDUBT(ms, ip, iLimit, mls);
+     return ZSTD_DUBT_findBestMatch(ms, ip, iLimit, offBasePtr, mls, dictMode);
+ }
+@@ -411,7 +421,8 @@ size_t ZSTD_BtFindBestMatch( ZSTD_MatchState_t* ms,
+ void ZSTD_dedicatedDictSearch_lazy_loadDictionary(ZSTD_MatchState_t* ms, const BYTE* const ip)
+ {
+     const BYTE* const base = ms->window.base;
+-    U32 const target = (U32)(ip - base);
++    U32 const baseAdj = ZSTD_W_BASEADJ(ms->window);
++    U32 const target = ZSTD_wIdx(ip, base, baseAdj);
+     U32* const hashTable = ms->hashTable;
+     U32* const chainTable = ms->chainTable;
+     U32 const chainSize = 1 << ms->cParams.chainLog;
+@@ -441,7 +452,7 @@ void ZSTD_dedicatedDictSearch_lazy_loadDictionary(ZSTD_MatchState_t* ms, const B
+ 
+     /* fill conventional hash table and conventional chain table */
+     for ( ; idx < target; idx++) {
+-        U32 const h = (U32)ZSTD_hashPtr(base + idx, hashLog, ms->cParams.minMatch);
++        U32 const h = (U32)ZSTD_hashPtr(ZSTD_wPtr(base, idx, baseAdj), hashLog, ms->cParams.minMatch);
+         if (idx >= tmpMinChain) {
+             tmpChainTable[idx - tmpMinChain] = hashTable[h];
+         }
+@@ -510,7 +521,7 @@ void ZSTD_dedicatedDictSearch_lazy_loadDictionary(ZSTD_MatchState_t* ms, const B
+ 
+     /* fill the buckets of the hash table */
+     for (idx = ms->nextToUpdate; idx < target; idx++) {
+-        U32 const h = (U32)ZSTD_hashPtr(base + idx, hashLog, ms->cParams.minMatch)
++        U32 const h = (U32)ZSTD_hashPtr(ZSTD_wPtr(base, idx, baseAdj), hashLog, ms->cParams.minMatch)
+                    << ZSTD_LAZY_DDSS_BUCKET_LOG;
+         U32 i;
+         /* Shift hash cache down 1. */
+@@ -533,8 +544,9 @@ size_t ZSTD_dedicatedDictSearch_lazy_search(size_t* offsetPtr, size_t ml, U32 nb
+                                             const U32 dictLimit, const size_t ddsIdx) {
+     const U32 ddsLowestIndex  = dms->window.dictLimit;
+     const BYTE* const ddsBase = dms->window.base;
++    U32 const ddsBaseAdj      = ZSTD_W_BASEADJ(dms->window);
+     const BYTE* const ddsEnd  = dms->window.nextSrc;
+-    const U32 ddsSize         = (U32)(ddsEnd - ddsBase);
++    const U32 ddsSize         = ZSTD_wIdx(ddsEnd, ddsBase, ddsBaseAdj);
+     const U32 ddsIndexDelta   = dictLimit - ddsSize;
+     const U32 bucketSize      = (1 << ZSTD_LAZY_DDSS_BUCKET_LOG);
+     const U32 bucketLimit     = nbAttempts < bucketSize - 1 ? nbAttempts : bucketSize - 1;
+@@ -542,7 +554,7 @@ size_t ZSTD_dedicatedDictSearch_lazy_search(size_t* offsetPtr, size_t ml, U32 nb
+     U32 matchIndex;
+ 
+     for (ddsAttempt = 0; ddsAttempt < bucketSize - 1; ddsAttempt++) {
+-        PREFETCH_L1(ddsBase + dms->hashTable[ddsIdx + ddsAttempt]);
++        PREFETCH_L1(ZSTD_wPtr(ddsBase, dms->hashTable[ddsIdx + ddsAttempt], ddsBaseAdj));
+     }
+ 
+     {
+@@ -556,7 +568,7 @@ size_t ZSTD_dedicatedDictSearch_lazy_search(size_t* offsetPtr, size_t ml, U32 nb
+         size_t currentMl=0;
+         const BYTE* match;
+         matchIndex = dms->hashTable[ddsIdx + ddsAttempt];
+-        match = ddsBase + matchIndex;
++        match = ZSTD_wPtr(ddsBase, matchIndex, ddsBaseAdj);
+ 
+         if (!matchIndex) {
+             return ml;
+@@ -591,14 +603,14 @@ size_t ZSTD_dedicatedDictSearch_lazy_search(size_t* offsetPtr, size_t ml, U32 nb
+         U32 chainAttempt;
+ 
+         for (chainAttempt = 0 ; chainAttempt < chainLimit; chainAttempt++) {
+-            PREFETCH_L1(ddsBase + dms->chainTable[chainIndex + chainAttempt]);
++            PREFETCH_L1(ZSTD_wPtr(ddsBase, dms->chainTable[chainIndex + chainAttempt], ddsBaseAdj));
+         }
+ 
+         for (chainAttempt = 0 ; chainAttempt < chainLimit; chainAttempt++, chainIndex++) {
+             size_t currentMl=0;
+             const BYTE* match;
+             matchIndex = dms->chainTable[chainIndex];
+-            match = ddsBase + matchIndex;
++            match = ZSTD_wPtr(ddsBase, matchIndex, ddsBaseAdj);
+ 
+             /* guaranteed by table construction */
+             assert(matchIndex >= ddsLowestIndex);
+@@ -639,11 +651,12 @@ U32 ZSTD_insertAndFindFirstIndex_internal(
+     U32* const chainTable = ms->chainTable;
+     const U32 chainMask = (1 << cParams->chainLog) - 1;
+     const BYTE* const base = ms->window.base;
+-    const U32 target = (U32)(ip - base);
++    U32 const baseAdj = ZSTD_W_BASEADJ(ms->window);
++    const U32 target = ZSTD_wIdx(ip, base, baseAdj);
+     U32 idx = ms->nextToUpdate;
+ 
+     while(idx < target) { /* catch up */
+-        size_t const h = ZSTD_hashPtr(base+idx, hashLog, mls);
++        size_t const h = ZSTD_hashPtr(ZSTD_wPtr(base, idx, baseAdj), hashLog, mls);
+         NEXT_IN_CHAIN(idx, chainMask) = hashTable[h];
+         hashTable[h] = idx;
+         idx++;
+@@ -675,11 +688,13 @@ size_t ZSTD_HcFindBestMatch(
+     const U32 chainSize = (1 << cParams->chainLog);
+     const U32 chainMask = chainSize-1;
+     const BYTE* const base = ms->window.base;
++    U32 const baseAdj = ZSTD_W_BASEADJ(ms->window);
++    U32 const dictBaseAdj = ZSTD_W_DICTADJ(ms->window);
+     const BYTE* const dictBase = ms->window.dictBase;
+     const U32 dictLimit = ms->window.dictLimit;
+-    const BYTE* const prefixStart = base + dictLimit;
+-    const BYTE* const dictEnd = dictBase + dictLimit;
+-    const U32 curr = (U32)(ip-base);
++    const BYTE* const prefixStart = ZSTD_wPtr(base, dictLimit, baseAdj);
++    const BYTE* const dictEnd = ZSTD_wPtr(dictBase, dictLimit, dictBaseAdj);
++    const U32 curr = ZSTD_wIdx(ip, base, baseAdj);
+     const U32 maxDistance = 1U << cParams->windowLog;
+     const U32 lowestValid = ms->window.lowLimit;
+     const U32 withinMaxDistance = (curr - lowestValid > maxDistance) ? curr - maxDistance : lowestValid;
+@@ -708,13 +723,13 @@ size_t ZSTD_HcFindBestMatch(
+     for ( ; (matchIndex>=lowLimit) & (nbAttempts>0) ; nbAttempts--) {
+         size_t currentMl=0;
+         if ((dictMode != ZSTD_extDict) || matchIndex >= dictLimit) {
+-            const BYTE* const match = base + matchIndex;
++            const BYTE* const match = ZSTD_wPtr(base, matchIndex, baseAdj);
+             assert(matchIndex >= dictLimit);   /* ensures this is true if dictMode != ZSTD_extDict */
+             /* read 4B starting from (match + ml + 1 - sizeof(U32)) */
+             if (MEM_read32(match + ml - 3) == MEM_read32(ip + ml - 3))   /* potentially better */
+                 currentMl = ZSTD_count(ip, match, iLimit);
+         } else {
+-            const BYTE* const match = dictBase + matchIndex;
++            const BYTE* const match = ZSTD_wPtr(dictBase, matchIndex, dictBaseAdj);
+             assert(match+4 <= dictEnd);
+             if (MEM_read32(match) == MEM_read32(ip))   /* assumption : matchIndex <= dictLimit-4 (by table construction) */
+                 currentMl = ZSTD_count_2segments(ip+4, match+4, iLimit, dictEnd, prefixStart) + 4;
+@@ -741,8 +756,9 @@ size_t ZSTD_HcFindBestMatch(
+         const U32 dmsChainMask         = dmsChainSize - 1;
+         const U32 dmsLowestIndex       = dms->window.dictLimit;
+         const BYTE* const dmsBase      = dms->window.base;
++        U32 const dmsBaseAdj           = ZSTD_W_BASEADJ(dms->window);
+         const BYTE* const dmsEnd       = dms->window.nextSrc;
+-        const U32 dmsSize              = (U32)(dmsEnd - dmsBase);
++        const U32 dmsSize              = ZSTD_wIdx(dmsEnd, dmsBase, dmsBaseAdj);
+         const U32 dmsIndexDelta        = dictLimit - dmsSize;
+         const U32 dmsMinChain = dmsSize > dmsChainSize ? dmsSize - dmsChainSize : 0;
+ 
+@@ -750,7 +766,7 @@ size_t ZSTD_HcFindBestMatch(
+ 
+         for ( ; (matchIndex>=dmsLowestIndex) & (nbAttempts>0) ; nbAttempts--) {
+             size_t currentMl=0;
+-            const BYTE* const match = dmsBase + matchIndex;
++            const BYTE* const match = ZSTD_wPtr(dmsBase, matchIndex, dmsBaseAdj);
+             assert(match+4 <= dmsEnd);
+             if (MEM_read32(match) == MEM_read32(ip))   /* assumption : matchIndex <= dictLimit-4 (by table construction) */
+                 currentMl = ZSTD_count_2segments(ip+4, match+4, iLimit, dmsEnd, prefixStart) + 4;
+@@ -841,11 +857,13 @@ void ZSTD_row_fillHashCache(ZSTD_MatchState_t* ms, const BYTE* base,
+     U32 const* const hashTable = ms->hashTable;
+     BYTE const* const tagTable = ms->tagTable;
+     U32 const hashLog = ms->rowHashLog;
+-    U32 const maxElemsToPrefetch = (base + idx) > iLimit ? 0 : (U32)(iLimit - (base + idx) + 1);
++    U32 const baseAdj = ZSTD_W_BASEADJ(ms->window);
++    const BYTE* const basePos = ZSTD_wPtr(base, idx, baseAdj);
++    U32 const maxElemsToPrefetch = basePos > iLimit ? 0 : (U32)(iLimit - basePos + 1);
+     U32 const lim = idx + MIN(ZSTD_ROW_HASH_CACHE_SIZE, maxElemsToPrefetch);
+ 
+     for (; idx < lim; ++idx) {
+-        U32 const hash = (U32)ZSTD_hashPtrSalted(base + idx, hashLog + ZSTD_ROW_HASH_TAG_BITS, mls, ms->hashSalt);
++        U32 const hash = (U32)ZSTD_hashPtrSalted(ZSTD_wPtr(base, idx, baseAdj), hashLog + ZSTD_ROW_HASH_TAG_BITS, mls, ms->hashSalt);
+         U32 const row = (hash >> ZSTD_ROW_HASH_TAG_BITS) << rowLog;
+         ZSTD_row_prefetch(hashTable, tagTable, row, rowLog);
+         ms->hashCache[idx & ZSTD_ROW_HASH_CACHE_MASK] = hash;
+@@ -864,11 +882,12 @@ FORCE_INLINE_TEMPLATE
+ ZSTD_ALLOW_POINTER_OVERFLOW_ATTR
+ U32 ZSTD_row_nextCachedHash(U32* cache, U32 const* hashTable,
+                                                   BYTE const* tagTable, BYTE const* base,
++                                                  U32 const baseAdj,
+                                                   U32 idx, U32 const hashLog,
+                                                   U32 const rowLog, U32 const mls,
+                                                   U64 const hashSalt)
+ {
+-    U32 const newHash = (U32)ZSTD_hashPtrSalted(base+idx+ZSTD_ROW_HASH_CACHE_SIZE, hashLog + ZSTD_ROW_HASH_TAG_BITS, mls, hashSalt);
++    U32 const newHash = (U32)ZSTD_hashPtrSalted(ZSTD_wPtr(base, idx+ZSTD_ROW_HASH_CACHE_SIZE, baseAdj), hashLog + ZSTD_ROW_HASH_TAG_BITS, mls, hashSalt);
+     U32 const row = (newHash >> ZSTD_ROW_HASH_TAG_BITS) << rowLog;
+     ZSTD_row_prefetch(hashTable, tagTable, row, rowLog);
+     {   U32 const hash = cache[idx & ZSTD_ROW_HASH_CACHE_MASK];
+@@ -891,17 +910,18 @@ void ZSTD_row_update_internalImpl(ZSTD_MatchState_t* ms,
+     BYTE* const tagTable = ms->tagTable;
+     U32 const hashLog = ms->rowHashLog;
+     const BYTE* const base = ms->window.base;
++    U32 const baseAdj = ZSTD_W_BASEADJ(ms->window);
+ 
+     DEBUGLOG(6, "ZSTD_row_update_internalImpl(): updateStartIdx=%u, updateEndIdx=%u", updateStartIdx, updateEndIdx);
+     for (; updateStartIdx < updateEndIdx; ++updateStartIdx) {
+-        U32 const hash = useCache ? ZSTD_row_nextCachedHash(ms->hashCache, hashTable, tagTable, base, updateStartIdx, hashLog, rowLog, mls, ms->hashSalt)
+-                                  : (U32)ZSTD_hashPtrSalted(base + updateStartIdx, hashLog + ZSTD_ROW_HASH_TAG_BITS, mls, ms->hashSalt);
++        U32 const hash = useCache ? ZSTD_row_nextCachedHash(ms->hashCache, hashTable, tagTable, base, baseAdj, updateStartIdx, hashLog, rowLog, mls, ms->hashSalt)
++                                  : (U32)ZSTD_hashPtrSalted(ZSTD_wPtr(base, updateStartIdx, baseAdj), hashLog + ZSTD_ROW_HASH_TAG_BITS, mls, ms->hashSalt);
+         U32 const relRow = (hash >> ZSTD_ROW_HASH_TAG_BITS) << rowLog;
+         U32* const row = hashTable + relRow;
+         BYTE* tagRow = tagTable + relRow;
+         U32 const pos = ZSTD_row_nextIndex(tagRow, rowMask);
+ 
+-        assert(hash == ZSTD_hashPtrSalted(base + updateStartIdx, hashLog + ZSTD_ROW_HASH_TAG_BITS, mls, ms->hashSalt));
++        assert(hash == ZSTD_hashPtrSalted(ZSTD_wPtr(base, updateStartIdx, baseAdj), hashLog + ZSTD_ROW_HASH_TAG_BITS, mls, ms->hashSalt));
+         tagRow[pos] = hash & ZSTD_ROW_HASH_TAG_MASK;
+         row[pos] = updateStartIdx;
+     }
+@@ -919,7 +939,7 @@ void ZSTD_row_update_internal(ZSTD_MatchState_t* ms, const BYTE* ip,
+ {
+     U32 idx = ms->nextToUpdate;
+     const BYTE* const base = ms->window.base;
+-    const U32 target = (U32)(ip - base);
++    const U32 target = ZSTD_wIdx(ip, base, ZSTD_W_BASEADJ(ms->window));
+     const U32 kSkipThreshold = 384;
+     const U32 kMaxMatchStartPositionsToUpdate = 96;
+     const U32 kMaxMatchEndPositionsToUpdate = 32;
+@@ -1151,11 +1171,13 @@ size_t ZSTD_RowFindBestMatch(
+     const U32 hashLog = ms->rowHashLog;
+     const ZSTD_compressionParameters* const cParams = &ms->cParams;
+     const BYTE* const base = ms->window.base;
++    U32 const baseAdj = ZSTD_W_BASEADJ(ms->window);
++    U32 const dictBaseAdj = ZSTD_W_DICTADJ(ms->window);
+     const BYTE* const dictBase = ms->window.dictBase;
+     const U32 dictLimit = ms->window.dictLimit;
+-    const BYTE* const prefixStart = base + dictLimit;
+-    const BYTE* const dictEnd = dictBase + dictLimit;
+-    const U32 curr = (U32)(ip-base);
++    const BYTE* const prefixStart = ZSTD_wPtr(base, dictLimit, baseAdj);
++    const BYTE* const dictEnd = ZSTD_wPtr(dictBase, dictLimit, dictBaseAdj);
++    const U32 curr = ZSTD_wIdx(ip, base, baseAdj);
+     const U32 maxDistance = 1U << cParams->windowLog;
+     const U32 lowestValid = ms->window.lowLimit;
+     const U32 withinMaxDistance = (curr - lowestValid > maxDistance) ? curr - maxDistance : lowestValid;
+@@ -1204,7 +1226,7 @@ size_t ZSTD_RowFindBestMatch(
+     /* Update the hashTable and tagTable up to (but not including) ip */
+     if (!ms->lazySkipping) {
+         ZSTD_row_update_internal(ms, ip, mls, rowLog, rowMask, 1 /* useCache */);
+-        hash = ZSTD_row_nextCachedHash(hashCache, hashTable, tagTable, base, curr, hashLog, rowLog, mls, hashSalt);
++        hash = ZSTD_row_nextCachedHash(hashCache, hashTable, tagTable, base, baseAdj, curr, hashLog, rowLog, mls, hashSalt);
+     } else {
+         /* Stop inserting every position when in the lazy skipping mode.
+          * The hash cache is also not kept up to date in this mode.
+@@ -1234,9 +1256,9 @@ size_t ZSTD_RowFindBestMatch(
+             if (matchIndex < lowLimit)
+                 break;
+             if ((dictMode != ZSTD_extDict) || matchIndex >= dictLimit) {
+-                PREFETCH_L1(base + matchIndex);
++                PREFETCH_L1(ZSTD_wPtr(base, matchIndex, baseAdj));
+             } else {
+-                PREFETCH_L1(dictBase + matchIndex);
++                PREFETCH_L1(ZSTD_wPtr(dictBase, matchIndex, dictBaseAdj));
+             }
+             matchBuffer[numMatches++] = matchIndex;
+             --nbAttempts;
+@@ -1258,13 +1280,13 @@ size_t ZSTD_RowFindBestMatch(
+             assert(matchIndex >= lowLimit);
+ 
+             if ((dictMode != ZSTD_extDict) || matchIndex >= dictLimit) {
+-                const BYTE* const match = base + matchIndex;
++                const BYTE* const match = ZSTD_wPtr(base, matchIndex, baseAdj);
+                 assert(matchIndex >= dictLimit);   /* ensures this is true if dictMode != ZSTD_extDict */
+                 /* read 4B starting from (match + ml + 1 - sizeof(U32)) */
+                 if (MEM_read32(match + ml - 3) == MEM_read32(ip + ml - 3))   /* potentially better */
+                     currentMl = ZSTD_count(ip, match, iLimit);
+             } else {
+-                const BYTE* const match = dictBase + matchIndex;
++                const BYTE* const match = ZSTD_wPtr(dictBase, matchIndex, dictBaseAdj);
+                 assert(match+4 <= dictEnd);
+                 if (MEM_read32(match) == MEM_read32(ip))   /* assumption : matchIndex <= dictLimit-4 (by table construction) */
+                     currentMl = ZSTD_count_2segments(ip+4, match+4, iLimit, dictEnd, prefixStart) + 4;
+@@ -1287,8 +1309,9 @@ size_t ZSTD_RowFindBestMatch(
+         /* TODO: Measure and potentially add prefetching to DMS */
+         const U32 dmsLowestIndex       = dms->window.dictLimit;
+         const BYTE* const dmsBase      = dms->window.base;
++        U32 const dmsBaseAdj           = ZSTD_W_BASEADJ(dms->window);
+         const BYTE* const dmsEnd       = dms->window.nextSrc;
+-        const U32 dmsSize              = (U32)(dmsEnd - dmsBase);
++        const U32 dmsSize              = ZSTD_wIdx(dmsEnd, dmsBase, dmsBaseAdj);
+         const U32 dmsIndexDelta        = dictLimit - dmsSize;
+ 
+         {   U32 const headGrouped = (*dmsTagRow & rowMask) * groupWidth;
+@@ -1303,7 +1326,7 @@ size_t ZSTD_RowFindBestMatch(
+                 if(matchPos == 0) continue;
+                 if (matchIndex < dmsLowestIndex)
+                     break;
+-                PREFETCH_L1(dmsBase + matchIndex);
++                PREFETCH_L1(ZSTD_wPtr(dmsBase, matchIndex, dmsBaseAdj));
+                 matchBuffer[numMatches++] = matchIndex;
+                 --nbAttempts;
+             }
+@@ -1315,7 +1338,7 @@ size_t ZSTD_RowFindBestMatch(
+                 assert(matchIndex >= dmsLowestIndex);
+                 assert(matchIndex < curr);
+ 
+-                {   const BYTE* const match = dmsBase + matchIndex;
++                {   const BYTE* const match = ZSTD_wPtr(dmsBase, matchIndex, dmsBaseAdj);
+                     assert(match+4 <= dmsEnd);
+                     if (MEM_read32(match) == MEM_read32(ip))
+                         currentMl = ZSTD_count_2segments(ip+4, match+4, iLimit, dmsEnd, prefixStart) + 4;
+@@ -1526,8 +1549,9 @@ size_t ZSTD_compressBlock_lazy_generic(
+     const BYTE* const iend = istart + srcSize;
+     const BYTE* const ilimit = (searchMethod == search_rowHash) ? iend - 8 - ZSTD_ROW_HASH_CACHE_SIZE : iend - 8;
+     const BYTE* const base = ms->window.base;
++    U32 const baseAdj = ZSTD_W_BASEADJ(ms->window);
+     const U32 prefixLowestIndex = ms->window.dictLimit;
+-    const BYTE* const prefixLowest = base + prefixLowestIndex;
++    const BYTE* const prefixLowest = ZSTD_wPtr(base, prefixLowestIndex, baseAdj);
+     const U32 mls = BOUNDED(4, ms->cParams.minMatch, 6);
+     const U32 rowLog = BOUNDED(4, ms->cParams.searchLog, 6);
+ 
+@@ -1540,17 +1564,18 @@ size_t ZSTD_compressBlock_lazy_generic(
+     const ZSTD_MatchState_t* const dms = ms->dictMatchState;
+     const U32 dictLowestIndex      = isDxS ? dms->window.dictLimit : 0;
+     const BYTE* const dictBase     = isDxS ? dms->window.base : NULL;
+-    const BYTE* const dictLowest   = isDxS ? dictBase + dictLowestIndex : NULL;
++    U32 const dictBaseAdj          = isDxS ? ZSTD_W_BASEADJ(dms->window) : 0;
++    const BYTE* const dictLowest   = isDxS ? ZSTD_wPtr(dictBase, dictLowestIndex, dictBaseAdj) : NULL;
+     const BYTE* const dictEnd      = isDxS ? dms->window.nextSrc : NULL;
+     const U32 dictIndexDelta       = isDxS ?
+-                                     prefixLowestIndex - (U32)(dictEnd - dictBase) :
++                                     prefixLowestIndex - ZSTD_wIdx(dictEnd, dictBase, dictBaseAdj) :
+                                      0;
+     const U32 dictAndPrefixLength = (U32)((ip - prefixLowest) + (dictEnd - dictLowest));
+ 
+     DEBUGLOG(5, "ZSTD_compressBlock_lazy_generic (dictMode=%u) (searchFunc=%u)", (U32)dictMode, (U32)searchMethod);
+     ip += (dictAndPrefixLength == 0);
+     if (dictMode == ZSTD_noDict) {
+-        U32 const curr = (U32)(ip - base);
++        U32 const curr = ZSTD_wIdx(ip, base, baseAdj);
+         U32 const windowLow = ZSTD_getLowestPrefixIndex(ms, curr, ms->cParams.windowLog);
+         U32 const maxRep = curr - windowLow;
+         if (offset_2 > maxRep) offsetSaved2 = offset_2, offset_2 = 0;
+@@ -1585,11 +1610,11 @@ size_t ZSTD_compressBlock_lazy_generic(
+ 
+         /* check repCode */
+         if (isDxS) {
+-            const U32 repIndex = (U32)(ip - base) + 1 - offset_1;
++            const U32 repIndex = ZSTD_wIdx(ip, base, baseAdj) + 1 - offset_1;
+             const BYTE* repMatch = ((dictMode == ZSTD_dictMatchState || dictMode == ZSTD_dedicatedDictSearch)
+                                 && repIndex < prefixLowestIndex) ?
+-                                   dictBase + (repIndex - dictIndexDelta) :
+-                                   base + repIndex;
++                                   ZSTD_wPtr(dictBase, repIndex - dictIndexDelta, dictBaseAdj) :
++                                   ZSTD_wPtr(base, repIndex, baseAdj);
+             if ((ZSTD_index_overlap_check(prefixLowestIndex, repIndex))
+                 && (MEM_read32(repMatch) == MEM_read32(ip+1)) ) {
+                 const BYTE* repMatchEnd = repIndex < prefixLowestIndex ? dictEnd : iend;
+@@ -1638,10 +1663,10 @@ size_t ZSTD_compressBlock_lazy_generic(
+                     matchLength = mlRep, offBase = REPCODE1_TO_OFFBASE, start = ip;
+             }
+             if (isDxS) {
+-                const U32 repIndex = (U32)(ip - base) - offset_1;
++                const U32 repIndex = ZSTD_wIdx(ip, base, baseAdj) - offset_1;
+                 const BYTE* repMatch = repIndex < prefixLowestIndex ?
+-                               dictBase + (repIndex - dictIndexDelta) :
+-                               base + repIndex;
++                               ZSTD_wPtr(dictBase, repIndex - dictIndexDelta, dictBaseAdj) :
++                               ZSTD_wPtr(base, repIndex, baseAdj);
+                 if ((ZSTD_index_overlap_check(prefixLowestIndex, repIndex))
+                     && (MEM_read32(repMatch) == MEM_read32(ip)) ) {
+                     const BYTE* repMatchEnd = repIndex < prefixLowestIndex ? dictEnd : iend;
+@@ -1674,10 +1699,10 @@ size_t ZSTD_compressBlock_lazy_generic(
+                         matchLength = mlRep, offBase = REPCODE1_TO_OFFBASE, start = ip;
+                 }
+                 if (isDxS) {
+-                    const U32 repIndex = (U32)(ip - base) - offset_1;
++                    const U32 repIndex = ZSTD_wIdx(ip, base, baseAdj) - offset_1;
+                     const BYTE* repMatch = repIndex < prefixLowestIndex ?
+-                                   dictBase + (repIndex - dictIndexDelta) :
+-                                   base + repIndex;
++                                   ZSTD_wPtr(dictBase, repIndex - dictIndexDelta, dictBaseAdj) :
++                                   ZSTD_wPtr(base, repIndex, baseAdj);
+                     if ((ZSTD_index_overlap_check(prefixLowestIndex, repIndex))
+                         && (MEM_read32(repMatch) == MEM_read32(ip)) ) {
+                         const BYTE* repMatchEnd = repIndex < prefixLowestIndex ? dictEnd : iend;
+@@ -1711,8 +1736,8 @@ size_t ZSTD_compressBlock_lazy_generic(
+                     { start--; matchLength++; }
+             }
+             if (isDxS) {
+-                U32 const matchIndex = (U32)((size_t)(start-base) - OFFBASE_TO_OFFSET(offBase));
+-                const BYTE* match = (matchIndex < prefixLowestIndex) ? dictBase + matchIndex - dictIndexDelta : base + matchIndex;
++                U32 const matchIndex = (U32)((size_t)ZSTD_wIdx(start, base, baseAdj) - OFFBASE_TO_OFFSET(offBase));
++                const BYTE* match = (matchIndex < prefixLowestIndex) ? ZSTD_wPtr(dictBase, matchIndex - dictIndexDelta, dictBaseAdj) : ZSTD_wPtr(base, matchIndex, baseAdj);
+                 const BYTE* const mStart = (matchIndex < prefixLowestIndex) ? dictLowest : prefixLowest;
+                 while ((start>anchor) && (match>mStart) && (start[-1] == match[-1])) { start--; match--; matchLength++; }  /* catch up */
+             }
+@@ -1735,11 +1760,11 @@ _storeSequence:
+         /* check immediate repcode */
+         if (isDxS) {
+             while (ip <= ilimit) {
+-                U32 const current2 = (U32)(ip-base);
++                U32 const current2 = ZSTD_wIdx(ip, base, baseAdj);
+                 U32 const repIndex = current2 - offset_2;
+                 const BYTE* repMatch = repIndex < prefixLowestIndex ?
+-                        dictBase - dictIndexDelta + repIndex :
+-                        base + repIndex;
++                        ZSTD_wPtr(dictBase, repIndex - dictIndexDelta, dictBaseAdj) :
++                        ZSTD_wPtr(base, repIndex, baseAdj);
+                 if ( (ZSTD_index_overlap_check(prefixLowestIndex, repIndex))
+                    && (MEM_read32(repMatch) == MEM_read32(ip)) ) {
+                     const BYTE* const repEnd2 = repIndex < prefixLowestIndex ? dictEnd : iend;
+@@ -1946,11 +1971,13 @@ size_t ZSTD_compressBlock_lazy_extDict_generic(
+     const BYTE* const iend = istart + srcSize;
+     const BYTE* const ilimit = searchMethod == search_rowHash ? iend - 8 - ZSTD_ROW_HASH_CACHE_SIZE : iend - 8;
+     const BYTE* const base = ms->window.base;
++    U32 const baseAdj = ZSTD_W_BASEADJ(ms->window);
++    U32 const dictBaseAdj = ZSTD_W_DICTADJ(ms->window);
+     const U32 dictLimit = ms->window.dictLimit;
+-    const BYTE* const prefixStart = base + dictLimit;
++    const BYTE* const prefixStart = ZSTD_wPtr(base, dictLimit, baseAdj);
+     const BYTE* const dictBase = ms->window.dictBase;
+-    const BYTE* const dictEnd  = dictBase + dictLimit;
+-    const BYTE* const dictStart  = dictBase + ms->window.lowLimit;
++    const BYTE* const dictEnd  = ZSTD_wPtr(dictBase, dictLimit, dictBaseAdj);
++    const BYTE* const dictStart  = ZSTD_wPtr(dictBase, ms->window.lowLimit, dictBaseAdj);
+     const U32 windowLog = ms->cParams.windowLog;
+     const U32 mls = BOUNDED(4, ms->cParams.minMatch, 6);
+     const U32 rowLog = BOUNDED(4, ms->cParams.searchLog, 6);
+@@ -1979,13 +2006,14 @@ size_t ZSTD_compressBlock_lazy_extDict_generic(
+         size_t matchLength=0;
+         size_t offBase = REPCODE1_TO_OFFBASE;
+         const BYTE* start=ip+1;
+-        U32 curr = (U32)(ip-base);
++        U32 curr = ZSTD_wIdx(ip, base, baseAdj);
+ 
+         /* check repCode */
+         {   const U32 windowLow = ZSTD_getLowestMatchIndex(ms, curr+1, windowLog);
+             const U32 repIndex = (U32)(curr+1 - offset_1);
+             const BYTE* const repBase = repIndex < dictLimit ? dictBase : base;
+-            const BYTE* const repMatch = repBase + repIndex;
++            U32 const repBaseAdj = repIndex < dictLimit ? dictBaseAdj : baseAdj;
++            const BYTE* const repMatch = ZSTD_wPtr(repBase, repIndex, repBaseAdj);
+             if ( (ZSTD_index_overlap_check(dictLimit, repIndex))
+                & (offset_1 <= curr+1 - windowLow) ) /* note: we are searching at curr+1 */
+             if (MEM_read32(ip+1) == MEM_read32(repMatch)) {
+@@ -2026,7 +2054,8 @@ size_t ZSTD_compressBlock_lazy_extDict_generic(
+                 const U32 windowLow = ZSTD_getLowestMatchIndex(ms, curr, windowLog);
+                 const U32 repIndex = (U32)(curr - offset_1);
+                 const BYTE* const repBase = repIndex < dictLimit ? dictBase : base;
+-                const BYTE* const repMatch = repBase + repIndex;
++                U32 const repBaseAdj = repIndex < dictLimit ? dictBaseAdj : baseAdj;
++                const BYTE* const repMatch = ZSTD_wPtr(repBase, repIndex, repBaseAdj);
+                 if ( (ZSTD_index_overlap_check(dictLimit, repIndex))
+                    & (offset_1 <= curr - windowLow) ) /* equivalent to `curr > repIndex >= windowLow` */
+                 if (MEM_read32(ip) == MEM_read32(repMatch)) {
+@@ -2058,7 +2087,8 @@ size_t ZSTD_compressBlock_lazy_extDict_generic(
+                     const U32 windowLow = ZSTD_getLowestMatchIndex(ms, curr, windowLog);
+                     const U32 repIndex = (U32)(curr - offset_1);
+                     const BYTE* const repBase = repIndex < dictLimit ? dictBase : base;
+-                    const BYTE* const repMatch = repBase + repIndex;
++                    U32 const repBaseAdj = repIndex < dictLimit ? dictBaseAdj : baseAdj;
++                    const BYTE* const repMatch = ZSTD_wPtr(repBase, repIndex, repBaseAdj);
+                     if ( (ZSTD_index_overlap_check(dictLimit, repIndex))
+                        & (offset_1 <= curr - windowLow) ) /* equivalent to `curr > repIndex >= windowLow` */
+                     if (MEM_read32(ip) == MEM_read32(repMatch)) {
+@@ -2085,8 +2115,8 @@ size_t ZSTD_compressBlock_lazy_extDict_generic(
+ 
+         /* catch up */
+         if (OFFBASE_IS_OFFSET(offBase)) {
+-            U32 const matchIndex = (U32)((size_t)(start-base) - OFFBASE_TO_OFFSET(offBase));
+-            const BYTE* match = (matchIndex < dictLimit) ? dictBase + matchIndex : base + matchIndex;
++            U32 const matchIndex = (U32)((size_t)ZSTD_wIdx(start, base, baseAdj) - OFFBASE_TO_OFFSET(offBase));
++            const BYTE* match = (matchIndex < dictLimit) ? ZSTD_wPtr(dictBase, matchIndex, dictBaseAdj) : ZSTD_wPtr(base, matchIndex, baseAdj);
+             const BYTE* const mStart = (matchIndex < dictLimit) ? dictStart : prefixStart;
+             while ((start>anchor) && (match>mStart) && (start[-1] == match[-1])) { start--; match--; matchLength++; }  /* catch up */
+             offset_2 = offset_1; offset_1 = (U32)OFFBASE_TO_OFFSET(offBase);
+@@ -2108,11 +2138,12 @@ _storeSequence:
+ 
+         /* check immediate repcode */
+         while (ip <= ilimit) {
+-            const U32 repCurrent = (U32)(ip-base);
++            const U32 repCurrent = ZSTD_wIdx(ip, base, baseAdj);
+             const U32 windowLow = ZSTD_getLowestMatchIndex(ms, repCurrent, windowLog);
+             const U32 repIndex = repCurrent - offset_2;
+             const BYTE* const repBase = repIndex < dictLimit ? dictBase : base;
+-            const BYTE* const repMatch = repBase + repIndex;
++            U32 const repBaseAdj = repIndex < dictLimit ? dictBaseAdj : baseAdj;
++            const BYTE* const repMatch = ZSTD_wPtr(repBase, repIndex, repBaseAdj);
+             if ( (ZSTD_index_overlap_check(dictLimit, repIndex))
+                & (offset_2 <= repCurrent - windowLow) ) /* equivalent to `curr > repIndex >= windowLow` */
+             if (MEM_read32(ip) == MEM_read32(repMatch)) {
+diff --git a/lib/compress/zstd_ldm.c b/lib/compress/zstd_ldm.c
+index 070551cad..11dc86c35 100644
+--- a/lib/compress/zstd_ldm.c
++++ b/lib/compress/zstd_ldm.c
+@@ -290,6 +290,7 @@ void ZSTD_ldm_fillHashTable(
+     U32 const bucketSizeLog = params->bucketSizeLog;
+     U32 const hBits = params->hashLog - bucketSizeLog;
+     BYTE const* const base = ldmState->window.base;
++    U32 const baseAdj = ZSTD_W_BASEADJ(ldmState->window);
+     BYTE const* const istart = ip;
+     ldmRollingHashState_t hashState;
+     size_t* const splits = ldmState->splitIndices;
+@@ -312,7 +313,7 @@ void ZSTD_ldm_fillHashTable(
+                 U32 const hash = (U32)(xxhash & (((U32)1 << hBits) - 1));
+                 ldmEntry_t entry;
+ 
+-                entry.offset = (U32)(split - base);
++                entry.offset = ZSTD_wIdx(split, base, baseAdj);
+                 entry.checksum = (U32)(xxhash >> 32);
+                 ZSTD_ldm_insertEntry(ldmState, hash, entry, params->bucketSizeLog);
+             }
+@@ -330,7 +331,7 @@ void ZSTD_ldm_fillHashTable(
+  *  (after a long match, only update tables a limited amount). */
+ static void ZSTD_ldm_limitTableUpdate(ZSTD_MatchState_t* ms, const BYTE* anchor)
+ {
+-    U32 const curr = (U32)(anchor - ms->window.base);
++    U32 const curr = ZSTD_wIdx(anchor, ms->window.base, ZSTD_W_BASEADJ(ms->window));
+     if (curr > ms->nextToUpdate + 1024) {
+         ms->nextToUpdate =
+             curr - MIN(512, curr - ms->nextToUpdate - 1024);
+@@ -352,10 +353,12 @@ size_t ZSTD_ldm_generateSequences_internal(
+     U32 const dictLimit = ldmState->window.dictLimit;
+     U32 const lowestIndex = extDict ? ldmState->window.lowLimit : dictLimit;
+     BYTE const* const base = ldmState->window.base;
++    U32 const baseAdj = ZSTD_W_BASEADJ(ldmState->window);
++    U32 const dictBaseAdj = ZSTD_W_DICTADJ(ldmState->window);
+     BYTE const* const dictBase = extDict ? ldmState->window.dictBase : NULL;
+-    BYTE const* const dictStart = extDict ? dictBase + lowestIndex : NULL;
+-    BYTE const* const dictEnd = extDict ? dictBase + dictLimit : NULL;
+-    BYTE const* const lowPrefixPtr = base + dictLimit;
++    BYTE const* const dictStart = extDict ? ZSTD_wPtr(dictBase, lowestIndex, dictBaseAdj) : NULL;
++    BYTE const* const dictEnd = extDict ? ZSTD_wPtr(dictBase, dictLimit, dictBaseAdj) : NULL;
++    BYTE const* const lowPrefixPtr = ZSTD_wPtr(base, dictLimit, baseAdj);
+     /* Input bounds */
+     BYTE const* const istart = (BYTE const*)src;
+     BYTE const* const iend = istart + srcSize;
+@@ -410,7 +413,7 @@ size_t ZSTD_ldm_generateSequences_internal(
+             ldmEntry_t const* bestEntry = NULL;
+             ldmEntry_t newEntry;
+ 
+-            newEntry.offset = (U32)(split - base);
++            newEntry.offset = ZSTD_wIdx(split, base, baseAdj);
+             newEntry.checksum = checksum;
+ 
+             /* If a split point would generate a sequence overlapping with
+@@ -428,9 +431,9 @@ size_t ZSTD_ldm_generateSequences_internal(
+                     continue;
+                 }
+                 if (extDict) {
+-                    BYTE const* const curMatchBase =
+-                        cur->offset < dictLimit ? dictBase : base;
+-                    BYTE const* const pMatch = curMatchBase + cur->offset;
++                    BYTE const* const pMatch = cur->offset < dictLimit
++                        ? ZSTD_wPtr(dictBase, cur->offset, dictBaseAdj)
++                        : ZSTD_wPtr(base, cur->offset, baseAdj);
+                     BYTE const* const matchEnd =
+                         cur->offset < dictLimit ? dictEnd : iend;
+                     BYTE const* const lowMatchPtr =
+@@ -443,7 +446,7 @@ size_t ZSTD_ldm_generateSequences_internal(
+                     curBackwardMatchLength = ZSTD_ldm_countBackwardsMatch_2segments(
+                             split, anchor, pMatch, lowMatchPtr, dictStart, dictEnd);
+                 } else { /* !extDict */
+-                    BYTE const* const pMatch = base + cur->offset;
++                    BYTE const* const pMatch = ZSTD_wPtr(base, cur->offset, baseAdj);
+                     curForwardMatchLength = ZSTD_count(split, pMatch, iend);
+                     if (curForwardMatchLength < minMatchLength) {
+                         continue;
+@@ -469,7 +472,7 @@ size_t ZSTD_ldm_generateSequences_internal(
+             }
+ 
+             /* Match found */
+-            offset = (U32)(split - base) - bestEntry->offset;
++            offset = ZSTD_wIdx(split, base, baseAdj) - bestEntry->offset;
+             mLength = forwardMatchLength + backwardMatchLength;
+             {
+                 rawSeq* const seq = rawSeqStore->seq + rawSeqStore->size;
+diff --git a/lib/compress/zstd_opt.c b/lib/compress/zstd_opt.c
+index 3d7171b75..e184d16e5 100644
+--- a/lib/compress/zstd_opt.c
++++ b/lib/compress/zstd_opt.c
+@@ -415,13 +415,14 @@ U32 ZSTD_insertAndFindFirstIndexHash3 (const ZSTD_MatchState_t* ms,
+     U32* const hashTable3 = ms->hashTable3;
+     U32 const hashLog3 = ms->hashLog3;
+     const BYTE* const base = ms->window.base;
++    U32 const baseAdj = ZSTD_W_BASEADJ(ms->window);
+     U32 idx = *nextToUpdate3;
+-    U32 const target = (U32)(ip - base);
++    U32 const target = ZSTD_wIdx(ip, base, baseAdj);
+     size_t const hash3 = ZSTD_hash3Ptr(ip, hashLog3);
+     assert(hashLog3 > 0);
+ 
+     while(idx < target) {
+-        hashTable3[ZSTD_hash3Ptr(base+idx, hashLog3)] = idx;
++        hashTable3[ZSTD_hash3Ptr(ZSTD_wPtr(base, idx, baseAdj), hashLog3)] = idx;
+         idx++;
+     }
+ 
+@@ -455,12 +456,14 @@ U32 ZSTD_insertBt1(
+     U32 matchIndex = hashTable[h];
+     size_t commonLengthSmaller=0, commonLengthLarger=0;
+     const BYTE* const base = ms->window.base;
++    U32 const baseAdj = ZSTD_W_BASEADJ(ms->window);
++    U32 const dictBaseAdj = ZSTD_W_DICTADJ(ms->window);
+     const BYTE* const dictBase = ms->window.dictBase;
+     const U32 dictLimit = ms->window.dictLimit;
+-    const BYTE* const dictEnd = dictBase + dictLimit;
+-    const BYTE* const prefixStart = base + dictLimit;
++    const BYTE* const dictEnd = ZSTD_wPtr(dictBase, dictLimit, dictBaseAdj);
++    const BYTE* const prefixStart = ZSTD_wPtr(base, dictLimit, baseAdj);
+     const BYTE* match;
+-    const U32 curr = (U32)(ip-base);
++    const U32 curr = ZSTD_wIdx(ip, base, baseAdj);
+     const U32 btLow = btMask >= curr ? 0 : curr - btMask;
+     U32* smallerPtr = bt + 2*(curr&btMask);
+     U32* largerPtr  = smallerPtr + 1;
+@@ -514,13 +517,13 @@ U32 ZSTD_insertBt1(
+ 
+         if (!extDict || (matchIndex+matchLength >= dictLimit)) {
+             assert(matchIndex+matchLength >= dictLimit);   /* might be wrong if actually extDict */
+-            match = base + matchIndex;
++            match = ZSTD_wPtr(base, matchIndex, baseAdj);
+             matchLength += ZSTD_count(ip+matchLength, match+matchLength, iend);
+         } else {
+-            match = dictBase + matchIndex;
++            match = ZSTD_wPtr(dictBase, matchIndex, dictBaseAdj);
+             matchLength += ZSTD_count_2segments(ip+matchLength, match+matchLength, iend, dictEnd, prefixStart);
+             if (matchIndex+matchLength >= dictLimit)
+-                match = base + matchIndex;   /* to prepare for next usage of match[matchLength] */
++                match = ZSTD_wPtr(base, matchIndex, baseAdj);   /* to prepare for next usage of match[matchLength] */
+         }
+ 
+         if (matchLength > bestLength) {
+@@ -565,18 +568,19 @@ void ZSTD_updateTree_internal(
+                 const U32 mls, const ZSTD_dictMode_e dictMode)
+ {
+     const BYTE* const base = ms->window.base;
+-    U32 const target = (U32)(ip - base);
++    U32 const baseAdj = ZSTD_W_BASEADJ(ms->window);
++    U32 const target = ZSTD_wIdx(ip, base, baseAdj);
+     U32 idx = ms->nextToUpdate;
+     DEBUGLOG(7, "ZSTD_updateTree_internal, from %u to %u  (dictMode:%u)",
+                 idx, target, dictMode);
+ 
+     while(idx < target) {
+-        U32 const forward = ZSTD_insertBt1(ms, base+idx, iend, target, mls, dictMode == ZSTD_extDict);
++        U32 const forward = ZSTD_insertBt1(ms, ZSTD_wPtr(base, idx, baseAdj), iend, target, mls, dictMode == ZSTD_extDict);
+         assert(idx < (U32)(idx + forward));
+         idx += forward;
+     }
+-    assert((size_t)(ip - base) <= (size_t)(U32)(-1));
+-    assert((size_t)(iend - base) <= (size_t)(U32)(-1));
++    assert((size_t)ZSTD_wIdx(ip, base, baseAdj) <= (size_t)(U32)(-1));
++    assert((size_t)ZSTD_wIdx(iend, base, baseAdj) <= (size_t)(U32)(-1));
+     ms->nextToUpdate = target;
+ }
+ 
+@@ -601,7 +605,9 @@ ZSTD_insertBtAndGetAllMatches (
+     const ZSTD_compressionParameters* const cParams = &ms->cParams;
+     U32 const sufficient_len = MIN(cParams->targetLength, ZSTD_OPT_NUM -1);
+     const BYTE* const base = ms->window.base;
+-    U32 const curr = (U32)(ip-base);
++    U32 const baseAdj = ZSTD_W_BASEADJ(ms->window);
++    U32 const dictBaseAdj = ZSTD_W_DICTADJ(ms->window);
++    U32 const curr = ZSTD_wIdx(ip, base, baseAdj);
+     U32 const hashLog = cParams->hashLog;
+     U32 const minMatch = (mls==3) ? 3 : 4;
+     U32* const hashTable = ms->hashTable;
+@@ -613,8 +619,8 @@ ZSTD_insertBtAndGetAllMatches (
+     size_t commonLengthSmaller=0, commonLengthLarger=0;
+     const BYTE* const dictBase = ms->window.dictBase;
+     U32 const dictLimit = ms->window.dictLimit;
+-    const BYTE* const dictEnd = dictBase + dictLimit;
+-    const BYTE* const prefixStart = base + dictLimit;
++    const BYTE* const dictEnd = ZSTD_wPtr(dictBase, dictLimit, dictBaseAdj);
++    const BYTE* const prefixStart = ZSTD_wPtr(base, dictLimit, baseAdj);
+     U32 const btLow = (btMask >= curr) ? 0 : curr - btMask;
+     U32 const windowLow = ZSTD_getLowestMatchIndex(ms, curr, cParams->windowLog);
+     U32 const matchLow = windowLow ? windowLow : 1;
+@@ -629,8 +635,9 @@ ZSTD_insertBtAndGetAllMatches (
+     const ZSTD_compressionParameters* const dmsCParams =
+                                       dictMode == ZSTD_dictMatchState ? &dms->cParams : NULL;
+     const BYTE* const dmsBase       = dictMode == ZSTD_dictMatchState ? dms->window.base : NULL;
++    U32         const dmsBaseAdj     = dictMode == ZSTD_dictMatchState ? ZSTD_W_BASEADJ(dms->window) : 0;
+     const BYTE* const dmsEnd        = dictMode == ZSTD_dictMatchState ? dms->window.nextSrc : NULL;
+-    U32         const dmsHighLimit  = dictMode == ZSTD_dictMatchState ? (U32)(dmsEnd - dmsBase) : 0;
++    U32         const dmsHighLimit  = dictMode == ZSTD_dictMatchState ? ZSTD_wIdx(dmsEnd, dmsBase, dmsBaseAdj) : 0;
+     U32         const dmsLowLimit   = dictMode == ZSTD_dictMatchState ? dms->window.lowLimit : 0;
+     U32         const dmsIndexDelta = dictMode == ZSTD_dictMatchState ? windowLow - dmsHighLimit : 0;
+     U32         const dmsHashLog    = dictMode == ZSTD_dictMatchState ? dmsCParams->hashLog : hashLog;
+@@ -659,8 +666,8 @@ ZSTD_insertBtAndGetAllMatches (
+                 }
+             } else {  /* repIndex < dictLimit || repIndex >= curr */
+                 const BYTE* const repMatch = dictMode == ZSTD_dictMatchState ?
+-                                             dmsBase + repIndex - dmsIndexDelta :
+-                                             dictBase + repIndex;
++                                             ZSTD_wPtr(dmsBase, repIndex - dmsIndexDelta, dmsBaseAdj) :
++                                             ZSTD_wPtr(dictBase, repIndex, dictBaseAdj);
+                 assert(curr >= windowLow);
+                 if ( dictMode == ZSTD_extDict
+                   && ( ((repOffset-1) /*intentional overflow*/ < curr - windowLow)  /* equivalent to `curr > repIndex >= windowLow` */
+@@ -694,10 +701,10 @@ ZSTD_insertBtAndGetAllMatches (
+           & (curr - matchIndex3 < (1<<18)) /*heuristic : longer distance likely too expensive*/ ) {
+             size_t mlen;
+             if ((dictMode == ZSTD_noDict) /*static*/ || (dictMode == ZSTD_dictMatchState) /*static*/ || (matchIndex3 >= dictLimit)) {
+-                const BYTE* const match = base + matchIndex3;
++                const BYTE* const match = ZSTD_wPtr(base, matchIndex3, baseAdj);
+                 mlen = ZSTD_count(ip, match, iLimit);
+             } else {
+-                const BYTE* const match = dictBase + matchIndex3;
++                const BYTE* const match = ZSTD_wPtr(dictBase, matchIndex3, dictBaseAdj);
+                 mlen = ZSTD_count_2segments(ip, match, iLimit, dictEnd, prefixStart);
+             }
+ 
+@@ -729,15 +736,15 @@ ZSTD_insertBtAndGetAllMatches (
+ 
+         if ((dictMode == ZSTD_noDict) || (dictMode == ZSTD_dictMatchState) || (matchIndex+matchLength >= dictLimit)) {
+             assert(matchIndex+matchLength >= dictLimit);  /* ensure the condition is correct when !extDict */
+-            match = base + matchIndex;
++            match = ZSTD_wPtr(base, matchIndex, baseAdj);
+             if (matchIndex >= dictLimit) assert(memcmp(match, ip, matchLength) == 0);  /* ensure early section of match is equal as expected */
+             matchLength += ZSTD_count(ip+matchLength, match+matchLength, iLimit);
+         } else {
+-            match = dictBase + matchIndex;
++            match = ZSTD_wPtr(dictBase, matchIndex, dictBaseAdj);
+             assert(memcmp(match, ip, matchLength) == 0);  /* ensure early section of match is equal as expected */
+             matchLength += ZSTD_count_2segments(ip+matchLength, match+matchLength, iLimit, dictEnd, prefixStart);
+             if (matchIndex+matchLength >= dictLimit)
+-                match = base + matchIndex;   /* prepare for match[matchLength] read */
++                match = ZSTD_wPtr(base, matchIndex, baseAdj);   /* prepare for match[matchLength] read */
+         }
+ 
+         if (matchLength > bestLength) {
+@@ -782,10 +789,10 @@ ZSTD_insertBtAndGetAllMatches (
+         for (; nbCompares && (dictMatchIndex > dmsLowLimit); --nbCompares) {
+             const U32* const nextPtr = dmsBt + 2*(dictMatchIndex & dmsBtMask);
+             size_t matchLength = MIN(commonLengthSmaller, commonLengthLarger);   /* guaranteed minimum nb of common bytes */
+-            const BYTE* match = dmsBase + dictMatchIndex;
++            const BYTE* match = ZSTD_wPtr(dmsBase, dictMatchIndex, dmsBaseAdj);
+             matchLength += ZSTD_count_2segments(ip+matchLength, match+matchLength, iLimit, dmsEnd, prefixStart);
+             if (dictMatchIndex+matchLength >= dmsHighLimit)
+-                match = base + dictMatchIndex + dmsIndexDelta;   /* to prepare for next usage of match[matchLength] */
++                match = ZSTD_wPtr(base, dictMatchIndex + dmsIndexDelta, baseAdj);   /* to prepare for next usage of match[matchLength] */
+ 
+             if (matchLength > bestLength) {
+                 matchIndex = dictMatchIndex + dmsIndexDelta;
+@@ -843,7 +850,7 @@ U32 ZSTD_btGetAllMatches_internal(
+ {
+     assert(BOUNDED(3, ms->cParams.minMatch, 6) == mls);
+     DEBUGLOG(8, "ZSTD_BtGetAllMatches(dictMode=%d, mls=%u)", (int)dictMode, mls);
+-    if (ip < ms->window.base + ms->nextToUpdate)
++    if (ip < ZSTD_wPtr(ms->window.base, ms->nextToUpdate, ZSTD_W_BASEADJ(ms->window)))
+         return 0;   /* skipped area */
+     ZSTD_updateTree_internal(ms, ip, iHighLimit, mls, dictMode);
+     return ZSTD_insertBtAndGetAllMatches(matches, ms, nextToUpdate3, ip, iHighLimit, dictMode, rep, ll0, lengthToBeat, mls);
+@@ -1088,7 +1095,7 @@ ZSTD_compressBlock_opt_generic(ZSTD_MatchState_t* ms,
+     const BYTE* const iend = istart + srcSize;
+     const BYTE* const ilimit = iend - 8;
+     const BYTE* const base = ms->window.base;
+-    const BYTE* const prefixStart = base + ms->window.dictLimit;
++    const BYTE* const prefixStart = ZSTD_wPtr(base, ms->window.dictLimit, ZSTD_W_BASEADJ(ms->window));
+     const ZSTD_compressionParameters* const cParams = &ms->cParams;
+ 
+     ZSTD_getAllMatchesFn getAllMatches = ZSTD_selectBtGetAllMatches(ms, dictMode);
+@@ -1110,7 +1117,7 @@ ZSTD_compressBlock_opt_generic(ZSTD_MatchState_t* ms,
+ 
+     /* init */
+     DEBUGLOG(5, "ZSTD_compressBlock_opt_generic: current=%u, prefix=%u, nextToUpdate=%u",
+-                (U32)(ip - base), ms->window.dictLimit, ms->nextToUpdate);
++                ZSTD_wIdx(ip, base, ZSTD_W_BASEADJ(ms->window)), ms->window.dictLimit, ms->nextToUpdate);
+     assert(optLevel <= 2);
+     ZSTD_rescaleFreqs(optStatePtr, (const BYTE*)src, srcSize, optLevel);
+     ip += (ip==prefixStart);
+@@ -1499,7 +1506,13 @@ void ZSTD_initStats_ultra(ZSTD_MatchState_t* ms,
+ 
+     /* invalidate first scan from history, only keep entropy stats */
+     ZSTD_resetSeqStore(seqStore);
++#if defined(__CHERI_PURE_CAPABILITY__)
++    /* AP21: moving the virtual base backward by srcSize is, under the in-bounds-base scheme,
++     * just increasing baseAdj by srcSize (the real base pointer stays valid/in-bounds). */
++    ZSTD_W_SET_BASEADJ(ms->window, ZSTD_W_BASEADJ(ms->window) + (U32)srcSize);
++#else
+     ms->window.base -= srcSize;
++#endif
+     ms->window.dictLimit += (U32)srcSize;
+     ms->window.lowLimit = ms->window.dictLimit;
+     ms->nextToUpdate = ms->window.dictLimit;
+@@ -1518,7 +1531,7 @@ size_t ZSTD_compressBlock_btultra2(
+         ZSTD_MatchState_t* ms, SeqStore_t* seqStore, U32 rep[ZSTD_REP_NUM],
+         const void* src, size_t srcSize)
+ {
+-    U32 const curr = (U32)((const BYTE*)src - ms->window.base);
++    U32 const curr = ZSTD_wIdx((const BYTE*)src, ms->window.base, ZSTD_W_BASEADJ(ms->window));
+     DEBUGLOG(5, "ZSTD_compressBlock_btultra2 (srcSize=%zu)", srcSize);
+ 
+     /* 2-passes strategy:
+diff --git a/lib/compress/zstdmt_compress.c b/lib/compress/zstdmt_compress.c
+index 0f1fe6d74..956ac5aaf 100644
+--- a/lib/compress/zstdmt_compress.c
++++ b/lib/compress/zstdmt_compress.c
+@@ -540,7 +540,7 @@ ZSTDMT_serialState_reset(SerialState* serialState,
+                 BYTE const* const dictEnd = (const BYTE*)dict + dictSize;
+                 ZSTD_window_update(&serialState->ldmState.window, dict, dictSize, /* forceNonContiguous */ 0);
+                 ZSTD_ldm_fillHashTable(&serialState->ldmState, (const BYTE*)dict, dictEnd, &params.ldmParams);
+-                serialState->ldmState.loadedDictEnd = params.forceWindow ? 0 : (U32)(dictEnd - serialState->ldmState.window.base);
++                serialState->ldmState.loadedDictEnd = params.forceWindow ? 0 : ZSTD_wIdx(dictEnd, serialState->ldmState.window.base, ZSTD_W_BASEADJ(serialState->ldmState.window));
+             } else {
+                 /* don't even load anything */
+             }
+@@ -1638,11 +1638,11 @@ static int ZSTDMT_doesOverlapWindow(Buffer buffer, ZSTD_window_t window)
+     Range prefix;
+ 
+     DEBUGLOG(5, "ZSTDMT_doesOverlapWindow");
+-    extDict.start = window.dictBase + window.lowLimit;
++    extDict.start = ZSTD_wPtr(window.dictBase, window.lowLimit, ZSTD_W_DICTADJ(window));
+     extDict.size = window.dictLimit - window.lowLimit;
+ 
+-    prefix.start = window.base + window.dictLimit;
+-    prefix.size = window.nextSrc - (window.base + window.dictLimit);
++    prefix.start = ZSTD_wPtr(window.base, window.dictLimit, ZSTD_W_BASEADJ(window));
++    prefix.size = window.nextSrc - ZSTD_wPtr(window.base, window.dictLimit, ZSTD_W_BASEADJ(window));
+     DEBUGLOG(5, "extDict [0x%zx, 0x%zx)",
+                 (size_t)extDict.start,
+                 (size_t)extDict.start + extDict.size);
+diff --git a/lib/decompress/zstd_decompress.c b/lib/decompress/zstd_decompress.c
+index 9eb98327e..e182b6233 100644
+--- a/lib/decompress/zstd_decompress.c
++++ b/lib/decompress/zstd_decompress.c
+@@ -1435,7 +1435,17 @@ size_t ZSTD_decompressContinue(ZSTD_DCtx* dctx, void* dst, size_t dstCapacity, c
+ static size_t ZSTD_refDictContent(ZSTD_DCtx* dctx, const void* dict, size_t dictSize)
+ {
+     dctx->dictEnd = dctx->previousDstEnd;
++#if defined(__CHERI_PURE_CAPABILITY__)
++    /* AP21: virtual base — subtraction can go before allocation, clearing tag.
++     * Compute address arithmetically while preserving dict's capability. */
++    dctx->virtualStart = (const char*)__builtin_cheri_address_set(
++        dict,
++        __builtin_cheri_address_get(dict) -
++        (__builtin_cheri_address_get(dctx->previousDstEnd) -
++         __builtin_cheri_address_get(dctx->prefixStart)));
++#else
+     dctx->virtualStart = (const char*)dict - ((const char*)(dctx->previousDstEnd) - (const char*)(dctx->prefixStart));
++#endif
+     dctx->prefixStart = dict;
+     dctx->previousDstEnd = (const char*)dict + dictSize;
+ #ifdef FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION
+diff --git a/lib/decompress/zstd_decompress_block.c b/lib/decompress/zstd_decompress_block.c
+index 862785a49..422191727 100644
+--- a/lib/decompress/zstd_decompress_block.c
++++ b/lib/decompress/zstd_decompress_block.c
+@@ -2179,7 +2179,16 @@ void ZSTD_checkContinuity(ZSTD_DCtx* dctx, const void* dst, size_t dstSize)
+ {
+     if (dst != dctx->previousDstEnd && dstSize > 0) {   /* not contiguous */
+         dctx->dictEnd = dctx->previousDstEnd;
++#if defined(__CHERI_PURE_CAPABILITY__)
++        /* AP21: virtual base — subtraction can go before allocation, clearing tag. */
++        dctx->virtualStart = (const char*)__builtin_cheri_address_set(
++            dst,
++            __builtin_cheri_address_get(dst) -
++            (__builtin_cheri_address_get(dctx->previousDstEnd) -
++             __builtin_cheri_address_get(dctx->prefixStart)));
++#else
+         dctx->virtualStart = (const char*)dst - ((const char*)(dctx->previousDstEnd) - (const char*)(dctx->prefixStart));
++#endif
+         dctx->prefixStart = dst;
+         dctx->previousDstEnd = dst;
+     }
+diff --git a/lib/legacy/zstd_v04.c b/lib/legacy/zstd_v04.c
+index 0da316c15..9218e13ed 100644
+--- a/lib/legacy/zstd_v04.c
++++ b/lib/legacy/zstd_v04.c
+@@ -2976,7 +2976,16 @@ static void ZSTD_checkContinuity(ZSTD_DCtx* dctx, const void* dst)
+     if (dst != dctx->previousDstEnd)   /* not contiguous */
+     {
+         dctx->dictEnd = dctx->previousDstEnd;
++#if defined(__CHERI_PURE_CAPABILITY__)
++        /* AP21: virtual base — use address arithmetic to avoid tag loss. */
++        dctx->vBase = (const char*)__builtin_cheri_address_set(
++            dst,
++            __builtin_cheri_address_get(dst) -
++            (__builtin_cheri_address_get(dctx->previousDstEnd) -
++             __builtin_cheri_address_get(dctx->base)));
++#else
+         dctx->vBase = (const char*)dst - ((const char*)(dctx->previousDstEnd) - (const char*)(dctx->base));
++#endif
+         dctx->base = dst;
+         dctx->previousDstEnd = dst;
+     }
+@@ -3022,7 +3031,16 @@ static size_t ZSTD_decompress_usingDict(ZSTD_DCtx* ctx,
+     {
+         ZSTD_decompress_insertDictionary(ctx, dict, dictSize);
+         ctx->dictEnd = ctx->previousDstEnd;
++#if defined(__CHERI_PURE_CAPABILITY__)
++        /* AP21: virtual base — use address arithmetic to avoid tag loss. */
++        ctx->vBase = (const char*)__builtin_cheri_address_set(
++            dst,
++            __builtin_cheri_address_get(dst) -
++            (__builtin_cheri_address_get(ctx->previousDstEnd) -
++             __builtin_cheri_address_get(ctx->base)));
++#else
+         ctx->vBase = (const char*)dst - ((const char*)(ctx->previousDstEnd) - (const char*)(ctx->base));
++#endif
+         ctx->base = dst;
+     }
+     else
+@@ -3223,7 +3241,16 @@ static size_t ZSTD_decompressContinue(ZSTD_DCtx* ctx, void* dst, size_t maxDstSi
+ static void ZSTD_decompress_insertDictionary(ZSTD_DCtx* ctx, const void* dict, size_t dictSize)
+ {
+     ctx->dictEnd = ctx->previousDstEnd;
++#if defined(__CHERI_PURE_CAPABILITY__)
++    /* AP21: virtual base — use address arithmetic to avoid tag loss. */
++    ctx->vBase = (const char*)__builtin_cheri_address_set(
++        dict,
++        __builtin_cheri_address_get(dict) -
++        (__builtin_cheri_address_get(ctx->previousDstEnd) -
++         __builtin_cheri_address_get(ctx->base)));
++#else
+     ctx->vBase = (const char*)dict - ((const char*)(ctx->previousDstEnd) - (const char*)(ctx->base));
++#endif
+     ctx->base = dict;
+     ctx->previousDstEnd = (const char*)dict + dictSize;
+ }
+diff --git a/lib/legacy/zstd_v05.c b/lib/legacy/zstd_v05.c
+index 7a3af4214..7664ddcaa 100644
+--- a/lib/legacy/zstd_v05.c
++++ b/lib/legacy/zstd_v05.c
+@@ -3330,7 +3330,16 @@ static void ZSTDv05_checkContinuity(ZSTDv05_DCtx* dctx, const void* dst)
+ {
+     if (dst != dctx->previousDstEnd) {   /* not contiguous */
+         dctx->dictEnd = dctx->previousDstEnd;
++#if defined(__CHERI_PURE_CAPABILITY__)
++        /* AP21: virtual base — use address arithmetic to avoid tag loss. */
++        dctx->vBase = (const char*)__builtin_cheri_address_set(
++            dst,
++            __builtin_cheri_address_get(dst) -
++            (__builtin_cheri_address_get(dctx->previousDstEnd) -
++             __builtin_cheri_address_get(dctx->base)));
++#else
+         dctx->vBase = (const char*)dst - ((const char*)(dctx->previousDstEnd) - (const char*)(dctx->base));
++#endif
+         dctx->base = dst;
+         dctx->previousDstEnd = dst;
+     }
+@@ -3613,7 +3622,16 @@ size_t ZSTDv05_decompressContinue(ZSTDv05_DCtx* dctx, void* dst, size_t maxDstSi
+ static void ZSTDv05_refDictContent(ZSTDv05_DCtx* dctx, const void* dict, size_t dictSize)
+ {
+     dctx->dictEnd = dctx->previousDstEnd;
++#if defined(__CHERI_PURE_CAPABILITY__)
++    /* AP21: virtual base — use address arithmetic to avoid tag loss. */
++    dctx->vBase = (const char*)__builtin_cheri_address_set(
++        dict,
++        __builtin_cheri_address_get(dict) -
++        (__builtin_cheri_address_get(dctx->previousDstEnd) -
++         __builtin_cheri_address_get(dctx->base)));
++#else
+     dctx->vBase = (const char*)dict - ((const char*)(dctx->previousDstEnd) - (const char*)(dctx->base));
++#endif
+     dctx->base = dict;
+     dctx->previousDstEnd = (const char*)dict + dictSize;
+ }
+diff --git a/lib/legacy/zstd_v06.c b/lib/legacy/zstd_v06.c
+index 88a39e2a0..20743917c 100644
+--- a/lib/legacy/zstd_v06.c
++++ b/lib/legacy/zstd_v06.c
+@@ -3465,7 +3465,16 @@ static void ZSTDv06_checkContinuity(ZSTDv06_DCtx* dctx, const void* dst)
+ {
+     if (dst != dctx->previousDstEnd) {   /* not contiguous */
+         dctx->dictEnd = dctx->previousDstEnd;
++#if defined(__CHERI_PURE_CAPABILITY__)
++        /* AP21: virtual base — use address arithmetic to avoid tag loss. */
++        dctx->vBase = (const char*)__builtin_cheri_address_set(
++            dst,
++            __builtin_cheri_address_get(dst) -
++            (__builtin_cheri_address_get(dctx->previousDstEnd) -
++             __builtin_cheri_address_get(dctx->base)));
++#else
+         dctx->vBase = (const char*)dst - ((const char*)(dctx->previousDstEnd) - (const char*)(dctx->base));
++#endif
+         dctx->base = dst;
+         dctx->previousDstEnd = dst;
+     }
+@@ -3750,7 +3759,16 @@ size_t ZSTDv06_decompressContinue(ZSTDv06_DCtx* dctx, void* dst, size_t dstCapac
+ static void ZSTDv06_refDictContent(ZSTDv06_DCtx* dctx, const void* dict, size_t dictSize)
+ {
+     dctx->dictEnd = dctx->previousDstEnd;
++#if defined(__CHERI_PURE_CAPABILITY__)
++    /* AP21: virtual base — use address arithmetic to avoid tag loss. */
++    dctx->vBase = (const char*)__builtin_cheri_address_set(
++        dict,
++        __builtin_cheri_address_get(dict) -
++        (__builtin_cheri_address_get(dctx->previousDstEnd) -
++         __builtin_cheri_address_get(dctx->base)));
++#else
+     dctx->vBase = (const char*)dict - ((const char*)(dctx->previousDstEnd) - (const char*)(dctx->base));
++#endif
+     dctx->base = dict;
+     dctx->previousDstEnd = (const char*)dict + dictSize;
+ }
+diff --git a/lib/legacy/zstd_v07.c b/lib/legacy/zstd_v07.c
+index cdc56288c..c9967e698 100644
+--- a/lib/legacy/zstd_v07.c
++++ b/lib/legacy/zstd_v07.c
+@@ -3678,7 +3678,16 @@ static void ZSTDv07_checkContinuity(ZSTDv07_DCtx* dctx, const void* dst)
+ {
+     if (dst != dctx->previousDstEnd) {   /* not contiguous */
+         dctx->dictEnd = dctx->previousDstEnd;
++#if defined(__CHERI_PURE_CAPABILITY__)
++        /* AP21: virtual base — use address arithmetic to avoid tag loss. */
++        dctx->vBase = (const char*)__builtin_cheri_address_set(
++            dst,
++            __builtin_cheri_address_get(dst) -
++            (__builtin_cheri_address_get(dctx->previousDstEnd) -
++             __builtin_cheri_address_get(dctx->base)));
++#else
+         dctx->vBase = (const char*)dst - ((const char*)(dctx->previousDstEnd) - (const char*)(dctx->base));
++#endif
+         dctx->base = dst;
+         dctx->previousDstEnd = dst;
+     }
+@@ -4032,7 +4041,16 @@ size_t ZSTDv07_decompressContinue(ZSTDv07_DCtx* dctx, void* dst, size_t dstCapac
+ static size_t ZSTDv07_refDictContent(ZSTDv07_DCtx* dctx, const void* dict, size_t dictSize)
+ {
+     dctx->dictEnd = dctx->previousDstEnd;
++#if defined(__CHERI_PURE_CAPABILITY__)
++    /* AP21: virtual base — use address arithmetic to avoid tag loss. */
++    dctx->vBase = (const char*)__builtin_cheri_address_set(
++        dict,
++        __builtin_cheri_address_get(dict) -
++        (__builtin_cheri_address_get(dctx->previousDstEnd) -
++         __builtin_cheri_address_get(dctx->base)));
++#else
+     dctx->vBase = (const char*)dict - ((const char*)(dctx->previousDstEnd) - (const char*)(dctx->base));
++#endif
+     dctx->base = dict;
+     dctx->previousDstEnd = (const char*)dict + dictSize;
+     return 0;

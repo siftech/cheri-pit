@@ -1,0 +1,66 @@
+#
+# Copyright (c) 2026 Smart Information Flow Technologies, LLC
+# SPDX-License-Identifier: MIT
+# 
+# This material is based upon work supported by DARPA and NIWC PAC under Contract
+# No. N66001-25-C-4001.
+#
+# Disclaimer: Any opinions, findings and conclusions or recommendations expressed in
+# this material are those of the author(s) and do not necessarily reflect the views of
+# DARPA and NIWC PAC.
+#
+# DISTRIBUTION STATEMENT A. Approved for public release. Distribution is unlimited.
+#
+
+# Dev workflow for cheri-pit. Run on ARM Morello / CHERI Linux hardware.
+#
+#   docker compose build cheri-linux   # the lean purecap build base
+#   docker compose build dev           # base + Node + agent CLI (+ mdBook)
+#   docker compose run dev             # interactive shell with the repo mounted at /workspace
+#
+# Inside `dev`, run `claude` and use /cheri-pit — the plugin auto-enables from this repo's
+# in-repo marketplace (.agent/settings.json, linked into place by the image entrypoint) after
+# you trust the project.
+services:
+  cheri-linux:
+    image: cheri-linux:latest
+    build:
+      context: .                  # repo root: the base bakes infra/deps/ AND library recipes from projects/
+      dockerfile: infra/base/Dockerfile
+      network: host               # rootless + --iptables=false: RUN steps need host net for egress
+
+  dev:
+    image: cheri-pit-dev:latest
+    build:
+      context: ./infra/dev
+      network: host               # rootless + --iptables=false: RUN steps need host net for egress
+      args:
+        CHERI_LINUX_IMAGE: cheri-linux:latest
+    depends_on:
+      - cheri-linux
+    network_mode: host
+    # In-session DooD fast-path: bind-mount the HOST rootless docker socket so the agent can
+    # `docker build` a port for quick local Phase-7 feedback. Convenience only — the AUTHORITATIVE,
+    # tamper-proof validation gate is CI (the validate-port job in .gitlab-ci.yml). The socket path
+    # comes from $XDG_RUNTIME_DIR (rootless docker's per-user runtime dir); set it in the launching
+    # shell (defaults to /run/user/1000). The dev image ships only the docker CLIENT — no daemon.
+    #
+    # SECURITY: a docker socket is a full escape to the host's *docker user* — rootless, so NOT host
+    # root. Accepted posture: agent trusted; upstream build.sh/test.sh untrusted but confined to the
+    # child containers a build/run spawns, which never see this socket. Harden per
+    # docs/cherilinux-docker-setup.md (--no-cache + unique tags; never forward this socket into a
+    # child container). Do NOT use `privileged: true` or the ROOTFUL /var/run/docker.sock.
+    volumes:
+      - .:/workspace
+      - claude-config:/root/.claude
+      - ${XDG_RUNTIME_DIR:-/run/user/1000}/docker.sock:/run/docker.sock
+    environment:
+      - ANTHROPIC_API_KEY
+      - ANTHROPIC_BASE_URL
+      - DOCKER_HOST=unix:///run/docker.sock
+    working_dir: /workspace
+    stdin_open: true
+    tty: true
+
+volumes:
+  claude-config:

@@ -1,0 +1,68 @@
+#
+# Copyright (c) 2026 Smart Information Flow Technologies, LLC
+# SPDX-License-Identifier: MIT
+#
+# This material is based upon work supported by DARPA and NIWC PAC under Contract
+# No. N66001-25-C-4001.
+#
+# Disclaimer: Any opinions, findings and conclusions or recommendations expressed in
+# this material are those of the author(s) and do not necessarily reflect the views of
+# DARPA and NIWC PAC.
+#
+# DISTRIBUTION STATEMENT A. Approved for public release. Distribution is unlimited.
+#
+
+# projects/curl/project.yaml -- metadata for the curl CHERI purecap port.
+
+name: curl
+homepage: https://curl.se/
+
+upstream:
+  repo: https://github.com/curl/curl.git
+  ref: "a05f34973e6c4bb629d018f7cb51487be1c904d8"
+  version: "8.20.0"
+
+language: c
+license: curl
+
+difficulty: medium
+status: ported
+kind: application
+cross_compile: false
+
+# Comprehensive reopen: deps built in-image (OpenSSL MAXIMAL + zlib) push the build well above
+# the HTTP-only port, and the full runtests.pl suite + native same-ref oracle ran ~90 min.
+build_timeout: 3h
+test_timeout: 3h
+
+# OpenSSL TLS + zlib compression. Both are kind:library ports with providers
+# (infra/deps/build-dep.sh {openssl,zlib}); the Dockerfile installs them into the sysroot.
+deps: [openssl, zlib]
+
+# AP01/AP07: ptr->int truncation for %p (lib/mprintf.c) + legacy form-array ABI (lib650.c).
+# AP86: NULL-DDC untagged const global in6addr_any struct-copy in the purecap test servers
+#       (reclassified from AP81 by the Phase 8 guide-updater — see PATCHES.md / port-notes).
+anti_patterns: [AP01, AP07, AP86]
+
+ported_with: cheri-pit@0.1.0
+maintainer: SIFT
+
+# Provenance — copied verbatim from skills/cheri-pit/provenance.sh curl, never typed.
+model_versions: [unknown]
+
+# Generated deterministically by the finalizer -- DO NOT hand-edit.
+# git diff --numstat a05f34973e..HEAD: files_changed=8 insertions=85 deletions=1
+# Test results from port-notes test header: 1527/1527 passing, 0 CHERI faults.
+metrics:
+  files_changed: 8
+  insertions: 85
+  deletions: 1
+  tests_passing: 1527
+  tests_total: 1527
+  cheri_faults: 0
+validation:
+  verdict: success
+  recipe_hash: da5b01f0585f50660fb3c952299273d1ecad765a1e6faaf9518207283a4f37ac
+  validated_at: '2026-11-10T21:41:29+00:00'
+  base_image_digest: sha256:343963c00fe817d4d2c2be1ead41195906fd112c4ca874148ec4572b40069968
+  runner: gitlab-ci:job/110981

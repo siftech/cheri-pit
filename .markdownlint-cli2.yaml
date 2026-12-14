@@ -1,0 +1,50 @@
+#
+# Copyright (c) 2026 Smart Information Flow Technologies, LLC
+# SPDX-License-Identifier: MIT
+# 
+# This material is based upon work supported by DARPA and NIWC PAC under Contract
+# No. N66001-25-C-4001.
+#
+# Disclaimer: Any opinions, findings and conclusions or recommendations expressed in
+# this material are those of the author(s) and do not necessarily reflect the views of
+# DARPA and NIWC PAC.
+#
+# DISTRIBUTION STATEMENT A. Approved for public release. Distribution is unlimited.
+#
+
+# markdownlint config — relax style rules that fight technical prose; keep structural checks.
+config:
+  MD013: false   # line length — guide prose and tables are intentionally wide
+  MD024: false   # duplicate headings — APNN sections reuse subheadings (Detect/Fix/...)
+  MD033: false   # inline HTML — used for comments in templates
+  MD034: false   # bare URLs
+  MD041: false   # first line need not be a top-level heading (mdBook SUMMARY, etc.)
+  MD004: false   # unordered-list bullet style (mixed -/+ in imported content)
+  MD007: false   # list indentation
+  MD012: false   # multiple consecutive blank lines
+  MD022: false   # blanks around headings (dense reference content)
+  MD031: false   # blanks around fenced code
+  MD032: false   # blanks around lists
+  MD058: false   # blanks around tables — same dense-reference policy as MD022/031/032; postdates this config
+  MD050: false   # strong style — some generated port-notes/*.md use __bold__ (the template itself uses **); disabled to avoid churn, re-enable after normalizing those files to **
+  MD040: false   # fenced-code language hint (many shell-session/example blocks)
+  MD060: false   # table column spacing style
+  MD026: false   # trailing punctuation in headings (e.g. "Interpret `si_code`:")
+# Hand-written, published, or load-bearing prose only.
+#
+# projects/**/*.md is deliberately NOT linted: those are agent-generated working artifacts, and
+# holding them to hand-written-prose rules produced 141 standing violations across 29 files,
+# which kept the whole markdownlint job permanently red. A gate that is always red is one
+# everybody learns to ignore. Suppressing the rules instead was tried and is worse -- turning off
+# MD058 (blanks-around-tables) makes prose following a table get misparsed AS a table row, which
+# then trips MD055/MD056. So the rules stay at full strength and the generated corpus stays out.
+#
+# plugins/**/*.md IS linted: SKILL.md, the 11 agent prompts and the 6 rule files are the actual
+# product of this repo, and were the only markdown in the tree that nothing checked.
+globs:
+  - "guide/src/**/*.md"
+  - "README.md"
+  - "plugins/**/*.md"
+  - ".agent/rules/**/*.md"
+ignores:
+  - "guide/book/**"

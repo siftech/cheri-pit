@@ -1,0 +1,649 @@
+diff --git a/ext/misc/spellfix.c b/ext/misc/spellfix.c
+index a132742a2c..29f2cc20d2 100644
+--- a/ext/misc/spellfix.c
++++ b/ext/misc/spellfix.c
+@@ -1011,13 +1011,24 @@ static int editDist3Core(
+   EditDist3Cost *p;
+   int res;
+   sqlite3_uint64 nByte;
+-  unsigned int stackSpace[SQLITE_SPELLFIX_STACKALLOC_SZ/sizeof(unsigned int)];
++  /* AP37: a2[] (EditDist3To, which contains the capability field apIns) is
++  ** carved out of this same buffer immediately after m[n]; keep the buffer's
++  ** base 16-aligned so a2 can be 16-aligned on purecap. */
++  unsigned int stackSpace[SQLITE_SPELLFIX_STACKALLOC_SZ/sizeof(unsigned int)]
++      __attribute__((aligned(16)));
+ 
+   /* allocate the Wagner matrix and the aTo[] array for the TO string */
+   if( n2>10000 ) return -2;
+   if( f.n>10000 ) return -2;
+   n = (f.n+1)*(n2+1);
++#ifdef __CHERI_PURE_CAPABILITY__
++  /* a2 = &m[n] (m is unsigned int, 4 bytes). a2[] holds the 16-byte capability
++  ** apIns, so it needs 16-byte alignment; round n up to a multiple of 4 so the
++  ** byte offset n*sizeof(m[0]) is a multiple of 16 (AP37). */
++  n = (n+3)&~3;
++#else
+   n = (n+1)&~1;
++#endif
+   nByte = n*sizeof(m[0]) + sizeof(a2[0])*n2;
+   if( nByte<=sizeof(stackSpace) ){
+     m = stackSpace;
+diff --git a/src/build.c b/src/build.c
+index 6e06e6604c..8335290b12 100644
+--- a/src/build.c
++++ b/src/build.c
+@@ -295,7 +295,18 @@ void sqlite3NestedParse(Parse *pParse, const char *zFormat, ...){
+   char *zSql;
+   sqlite3 *db = pParse->db;
+   u32 savedDbFlags = db->mDbFlags;
++#ifdef __CHERI_PURE_CAPABILITY__
++  /* AP16: the PARSE_TAIL of a Parse contains capability-bearing pointer fields
++  ** (pNewTable, pNewTrigger, ...). It is saved/restored here with memcpy. On
++  ** purecap, memcpy preserves capability tags only when BOTH operands are
++  ** 16-byte aligned; PARSE_TAIL(pParse) and PARSE_TAIL_SZ already are, but a
++  ** plain char[] buffer is only 1-aligned, so the round-trip would clear the
++  ** tag of every pointer in the tail (e.g. pNewTable -> CHERITAG at delete).
++  ** Align the save buffer to a capability. */
++  char saveBuf[PARSE_TAIL_SZ] __attribute__((aligned(16)));
++#else
+   char saveBuf[PARSE_TAIL_SZ];
++#endif
+ 
+   if( pParse->nErr ) return;
+   if( pParse->eParseMode ) return;
+diff --git a/src/mem1.c b/src/mem1.c
+index 12f96beaec..1a9edd8b3c 100644
+--- a/src/mem1.c
++++ b/src/mem1.c
+@@ -117,6 +117,17 @@ static malloc_zone_t* _sqliteZone_;
+ 
+ #endif /* __APPLE__ or not __APPLE__ */
+ 
++/*
++** CHERI purecap: the memory header must be 16-byte aligned so that the
++** returned pointer preserves the 16-byte alignment from malloc().
++** On conventional platforms the 8-byte sqlite3_int64 header suffices.
++*/
++#ifdef __CHERI_PURE_CAPABILITY__
++# define SQLITE_MEM_HDR_SZ 16
++#else
++# define SQLITE_MEM_HDR_SZ 8
++#endif
++
+ /*
+ ** Like malloc(), but remember the size of the allocation
+ ** so that we can find it later using sqlite3MemSize().
+@@ -139,10 +150,10 @@ static void *sqlite3MemMalloc(int nByte){
+   sqlite3_int64 *p;
+   assert( nByte>0 );
+   testcase( ROUND8(nByte)!=nByte );
+-  p = SQLITE_MALLOC( nByte+8 );
++  p = SQLITE_MALLOC( nByte+SQLITE_MEM_HDR_SZ );
+   if( p ){
+     p[0] = nByte;
+-    p++;
++    p = (sqlite3_int64*)((char*)p + SQLITE_MEM_HDR_SZ);
+   }else{
+     testcase( sqlite3GlobalConfig.xLog!=0 );
+     sqlite3_log(SQLITE_NOMEM, "failed to allocate %u bytes of memory", nByte);
+@@ -165,7 +176,7 @@ static void sqlite3MemFree(void *pPrior){
+ #else
+   sqlite3_int64 *p = (sqlite3_int64*)pPrior;
+   assert( pPrior!=0 );
+-  p--;
++  p = (sqlite3_int64*)((char*)p - SQLITE_MEM_HDR_SZ);
+   SQLITE_FREE(p);
+ #endif
+ }
+@@ -182,7 +193,7 @@ static int sqlite3MemSize(void *pPrior){
+   sqlite3_int64 *p;
+   assert( pPrior!=0 );
+   p = (sqlite3_int64*)pPrior;
+-  p--;
++  p = (sqlite3_int64*)((char*)p - SQLITE_MEM_HDR_SZ);
+   return (int)p[0];
+ #endif
+ }
+@@ -211,11 +222,11 @@ static void *sqlite3MemRealloc(void *pPrior, int nByte){
+   sqlite3_int64 *p = (sqlite3_int64*)pPrior;
+   assert( pPrior!=0 && nByte>0 );
+   assert( nByte==ROUND8(nByte) ); /* EV: R-46199-30249 */
+-  p--;
+-  p = SQLITE_REALLOC(p, nByte+8 );
++  p = (sqlite3_int64*)((char*)p - SQLITE_MEM_HDR_SZ);
++  p = SQLITE_REALLOC(p, nByte+SQLITE_MEM_HDR_SZ );
+   if( p ){
+     p[0] = nByte;
+-    p++;
++    p = (sqlite3_int64*)((char*)p + SQLITE_MEM_HDR_SZ);
+   }else{
+     testcase( sqlite3GlobalConfig.xLog!=0 );
+     sqlite3_log(SQLITE_NOMEM,
+diff --git a/src/printf.c b/src/printf.c
+index de242da028..60638bf272 100644
+--- a/src/printf.c
++++ b/src/printf.c
+@@ -443,6 +443,18 @@ void sqlite3_str_vappendf(
+         }else{
+           if( bArgList ){
+             longvalue = (u64)getIntArg(pArgList);
++#ifdef __CHERI_PURE_CAPABILITY__
++          }else if( xtype==etPOINTER ){
++            /* On CHERI purecap sizeof(void*)==16 matches neither
++            ** sizeof(i64) nor sizeof(long int) (both 8), so the flag_long
++            ** computation above leaves flag_long==0 for a pointer.  The
++            ** generic integer path would then consume the 16-byte
++            ** capability argument as a 4-byte unsigned int -- producing a
++            ** wrong address AND desyncing the va_arg cursor, corrupting
++            ** every later conversion in the same format string.  Fetch the
++            ** pointer as a pointer and format its address. */
++            longvalue = (u64)(uintptr_t)va_arg(ap,void*);
++#endif
+           }else if( flag_long ){
+             if( flag_long==2 ){
+               longvalue = va_arg(ap,u64);
+diff --git a/src/sqliteInt.h b/src/sqliteInt.h
+index c6c221a433..e62ab943f7 100644
+--- a/src/sqliteInt.h
++++ b/src/sqliteInt.h
+@@ -918,6 +918,8 @@ typedef INT16_TYPE LogEst;
+ */
+ #if defined(HAVE_STDINT_H)
+   typedef uintptr_t uptr;
++#elif defined(__CHERI_PURE_CAPABILITY__)
++  typedef uintptr_t uptr;
+ #elif SQLITE_PTRSIZE==4
+   typedef u32 uptr;
+ #else
+@@ -1042,19 +1044,25 @@ typedef INT16_TYPE LogEst;
+ ** ROUND8P() assumes that the argument is already an integer number of
+ ** pointers in size, and so it is a no-op on systems where the pointer
+ ** size is 8.
++**
++** CHERI purecap: capabilities require 16-byte alignment.  All sub-
++** allocation rounding must use 16 so that pointer-bearing structs
++** land at valid capability-aligned addresses.
+ */
+-#define ROUND8(x)     (((x)+7)&~7)
+-#if SQLITE_PTRSIZE==8
+-# define ROUND8P(x)   (x)
++#ifdef __CHERI_PURE_CAPABILITY__
++# define ROUND8(x)     (((x)+15)&~15)
++# define ROUND8P(x)    (((x)+15)&~15)
++# define ROUNDDOWN8(x)  ((x)&~15)
+ #else
+-# define ROUND8P(x)   (((x)+7)&~7)
++# define ROUND8(x)     (((x)+7)&~7)
++# if SQLITE_PTRSIZE==8
++#  define ROUND8P(x)   (x)
++# else
++#  define ROUND8P(x)   (((x)+7)&~7)
++# endif
++# define ROUNDDOWN8(x) ((x)&~7)
+ #endif
+ 
+-/*
+-** Round down to the nearest multiple of 8
+-*/
+-#define ROUNDDOWN8(x) ((x)&~7)
+-
+ /*
+ ** Assert that the pointer X is aligned to an 8-byte boundary.  This
+ ** macro is used only within assert() to verify that the code gets
+@@ -1063,9 +1071,13 @@ typedef INT16_TYPE LogEst;
+ ** Except, if SQLITE_4_BYTE_ALIGNED_MALLOC is defined, then the
+ ** underlying malloc() implementation might return us 4-byte aligned
+ ** pointers.  In that case, only verify 4-byte alignment.
++**
++** CHERI purecap: check 16-byte alignment instead.
+ */
+ #ifdef SQLITE_4_BYTE_ALIGNED_MALLOC
+ # define EIGHT_BYTE_ALIGNMENT(X)   ((((uptr)(X) - (uptr)0)&3)==0)
++#elif defined(__CHERI_PURE_CAPABILITY__)
++# define EIGHT_BYTE_ALIGNMENT(X)   ((((uptr)(X) - (uptr)0)&15)==0)
+ #else
+ # define EIGHT_BYTE_ALIGNMENT(X)   ((((uptr)(X) - (uptr)0)&7)==0)
+ #endif
+@@ -4854,6 +4866,10 @@ char *sqlite3VMPrintf(sqlite3*,const char*, va_list);
+ #endif
+ #if defined(SQLITE_TEST)
+   void *sqlite3TestTextToPtr(const char*);
++# ifdef __CHERI_PURE_CAPABILITY__
++  /* AP81/AP15 provenance registry for the test harness pointer round-trip. */
++  void sqlite3TestRegisterPtr(void*);
++# endif
+ #endif
+ 
+ #if defined(SQLITE_DEBUG)
+diff --git a/src/test1.c b/src/test1.c
+index 3ca5c837a7..2080c13945 100644
+--- a/src/test1.c
++++ b/src/test1.c
+@@ -54,10 +54,84 @@ static int testHexToInt(int h){
+     return h - 'A' + 10;
+   }
+ }
++#ifdef __CHERI_PURE_CAPABILITY__
++#include <cheriintrin.h>
++/* AP81/AP15: On the null-DDC Morello/musl target a pointer CANNOT be rebuilt
++** from its bare integer address (there is no valid DDC to re-derive from). The
++** TCL test harness round-trips object pointers through hex strings: a producer
++** (sqlite3TestMakePointerStr / get_sqlite_pointer / the test2/3/4 %p sites)
++** prints "%p" and later a consumer (sqlite3TestTextToPtr) parses it back. To
++** preserve capability provenance, keep a per-process registry mapping each live
++** pointer's ADDRESS to its full capability, populated at stringify time and
++** consulted at parse time, so the recovered pointer keeps its tag and bounds.
++** Open-addressed hash, newest-wins (a reused address resolves to its current
++** object), grows on load. A genuine raw-hex-pointer test (no matching producer)
++** misses the registry and gets an untagged pointer -- the honest AP81 outcome
++** for those specific, deselectable tests. */
++static void **sqlite3TestPtrTab = 0;
++static unsigned sqlite3TestPtrCap = 0;   /* power of two, or 0 */
++static unsigned sqlite3TestPtrCnt = 0;
++static void sqlite3TestPtrInsert(void *p){
++  ptraddr_t a = cheri_address_get(p);
++  unsigned h = (unsigned)((a>>4) & (sqlite3TestPtrCap-1));
++  unsigned i;
++  for(i=0; i<sqlite3TestPtrCap; i++){
++    unsigned j = (h+i) & (sqlite3TestPtrCap-1);
++    void *e = sqlite3TestPtrTab[j];
++    if( e==0 ){ sqlite3TestPtrTab[j]=p; sqlite3TestPtrCnt++; return; }
++    if( cheri_address_get(e)==a ){ sqlite3TestPtrTab[j]=p; return; }
++  }
++}
++void sqlite3TestRegisterPtr(void *p){
++  if( p==0 ) return;
++  if( sqlite3TestPtrCap==0 || sqlite3TestPtrCnt*4 >= sqlite3TestPtrCap*3 ){
++    unsigned newCap = sqlite3TestPtrCap ? sqlite3TestPtrCap*2 : 4096;
++    void **old = sqlite3TestPtrTab;
++    unsigned oldCap = sqlite3TestPtrCap, k;
++    sqlite3TestPtrTab = (void**)calloc(newCap, sizeof(void*));
++    if( sqlite3TestPtrTab==0 ){ sqlite3TestPtrTab=old; return; } /* keep old */
++    sqlite3TestPtrCap = newCap;
++    sqlite3TestPtrCnt = 0;
++    for(k=0;k<oldCap;k++){ if(old[k]) sqlite3TestPtrInsert(old[k]); }
++    free(old);
++  }
++  sqlite3TestPtrInsert(p);
++}
++static void *sqlite3TestLookupPtr(ptraddr_t a){
++  unsigned h, i;
++  if( sqlite3TestPtrCap==0 ) return 0;
++  h = (unsigned)((a>>4) & (sqlite3TestPtrCap-1));
++  for(i=0; i<sqlite3TestPtrCap; i++){
++    unsigned j = (h+i) & (sqlite3TestPtrCap-1);
++    void *e = sqlite3TestPtrTab[j];
++    if( e==0 ) break;
++    if( cheri_address_get(e)==a ) return e;
++  }
++  /* AP81: no exact base match. The harness forms INTERIOR pointers by integer
++  ** arithmetic on a registered base address (e.g. tabfunc01 does
++  ** [expr {$PTR2+16}] to point at p[2] of an int64array_addr allocation, then
++  ** carray()/remember() dereference it). A bare integer cannot be rebuilt into a
++  ** tagged pointer on the null-DDC target, so scan the registry for a capability
++  ** whose bounds CONTAIN `a` and re-derive the interior pointer from it via
++  ** cheri_address_set -- preserving tag, provenance and the original bounds. */
++  for(i=0; i<sqlite3TestPtrCap; i++){
++    void *e = sqlite3TestPtrTab[i];
++    if( e==0 ) continue;
++    {
++      ptraddr_t base = cheri_base_get(e);
++      size_t len = cheri_length_get(e);
++      if( a>=base && a < base+len ){
++        return cheri_address_set(e, a);
++      }
++    }
++  }
++  return 0;
++}
++#endif /* __CHERI_PURE_CAPABILITY__ */
++
+ void *sqlite3TestTextToPtr(const char *z){
+   void *p;
+   u64 v;
+-  u32 v2;
+   if( z[0]=='0' && z[1]=='x' ){
+     z += 2;
+   }
+@@ -66,14 +140,29 @@ void *sqlite3TestTextToPtr(const char *z){
+     v = (v<<4) + testHexToInt(*z);
+     z++;
+   }
+-  if( sizeof(p)==sizeof(v) ){
+-    memcpy(&p, &v, sizeof(p));
+-  }else{
+-    assert( sizeof(p)==sizeof(v2) );
+-    v2 = (u32)v;
+-    memcpy(&p, &v2, sizeof(p));
++#ifdef __CHERI_PURE_CAPABILITY__
++  /* Recover the live capability from the provenance registry (AP81/AP15). On a
++  ** miss, return an untagged pointer carrying the right address WITHOUT the
++  ** out-of-bounds memcpy the non-CHERI path below would perform (sizeof(p)==16
++  ** matches neither branch there). */
++  p = sqlite3TestLookupPtr((ptraddr_t)v);
++  if( p==0 ){
++    p = (void*)(uintptr_t)v;   /* untagged; honest AP81 for raw-hex tests */
+   }
+   return p;
++#else
++  {
++    u32 v2;
++    if( sizeof(p)==sizeof(v) ){
++      memcpy(&p, &v, sizeof(p));
++    }else{
++      assert( sizeof(p)==sizeof(v2) );
++      v2 = (u32)v;
++      memcpy(&p, &v2, sizeof(p));
++    }
++  }
++  return p;
++#endif
+ }
+ 
+ 
+@@ -101,6 +190,9 @@ static int SQLITE_TCLAPI get_sqlite_pointer(
+     return TCL_ERROR;
+   }
+   p = (struct SqliteDb*)cmdInfo.objClientData;
++#ifdef __CHERI_PURE_CAPABILITY__
++  sqlite3TestRegisterPtr(p->db);   /* AP81: preserve provenance across the round-trip */
++#endif
+   sqlite3_snprintf(sizeof(zBuf), zBuf, "%p", p->db);
+   Tcl_AppendResult(interp, zBuf, NULL);
+   return TCL_OK;
+@@ -185,6 +277,9 @@ static int getStmtPointer(
+ ** that helps.  If nothing works, a fatal error is generated.
+ */
+ int sqlite3TestMakePointerStr(Tcl_Interp *interp, char *zPtr, void *p){
++#ifdef __CHERI_PURE_CAPABILITY__
++  sqlite3TestRegisterPtr(p);   /* AP81: preserve provenance across the round-trip */
++#endif
+   sqlite3_snprintf(100, zPtr, "%p", p);
+   return TCL_OK;
+ }
+@@ -1076,12 +1171,21 @@ static void inttoptrFunc(
+   void *p;
+   sqlite3_int64 i64;
+   i64 = sqlite3_value_int64(argv[0]);
++#ifdef __CHERI_PURE_CAPABILITY__
++  /* AP81/AP15: the integer is an array address produced by {int,int64,double,
++  ** text}array_addr, which register the live capability. Recover it so carray()
++  ** gets a tagged, in-bounds pointer. (The non-CHERI memcpy path below reads OOB
++  ** on purecap since sizeof(p)==16 matches neither branch.) */
++  p = sqlite3TestLookupPtr((ptraddr_t)i64);
++  if( p==0 ) p = (void*)(uintptr_t)i64;
++#else
+   if( sizeof(i64)==sizeof(p) ){
+     memcpy(&p, &i64, sizeof(p));
+   }else{
+     int i32 = i64 & 0xffffffff;
+     memcpy(&p, &i32, sizeof(p));
+   }
++#endif
+   sqlite3_result_pointer(context, p, "carray", 0);
+ }
+ 
+@@ -3855,6 +3959,9 @@ static int SQLITE_TCLAPI test_intarray_addr(
+       }
+     }
+   }  
++#ifdef __CHERI_PURE_CAPABILITY__
++  sqlite3TestRegisterPtr(p);  /* AP81: register so inttoptr() recovers the tagged cap */
++#endif
+   Tcl_SetObjResult(interp, Tcl_NewWideIntObj((uptr)p));
+   return TCL_OK;
+ }
+@@ -3891,6 +3998,9 @@ static int SQLITE_TCLAPI test_int64array_addr(
+       p[i] = v;
+     }
+   }  
++#ifdef __CHERI_PURE_CAPABILITY__
++  sqlite3TestRegisterPtr(p);  /* AP81: register so inttoptr() recovers the tagged cap */
++#endif
+   Tcl_SetObjResult(interp, Tcl_NewWideIntObj((uptr)p));
+   return TCL_OK;
+ }
+@@ -3925,6 +4035,9 @@ static int SQLITE_TCLAPI test_doublearray_addr(
+       }
+     }
+   }  
++#ifdef __CHERI_PURE_CAPABILITY__
++  sqlite3TestRegisterPtr(p);  /* AP81: register so inttoptr() recovers the tagged cap */
++#endif
+   Tcl_SetObjResult(interp, Tcl_NewWideIntObj((uptr)p));
+   return TCL_OK;
+ }
+@@ -3958,6 +4071,9 @@ static int SQLITE_TCLAPI test_textarray_addr(
+     }
+   }
+   n = objc-1;
++#ifdef __CHERI_PURE_CAPABILITY__
++  sqlite3TestRegisterPtr(p);  /* AP81: register so inttoptr() recovers the tagged cap */
++#endif
+   Tcl_SetObjResult(interp, Tcl_NewWideIntObj((uptr)p));
+   return TCL_OK;
+ }
+diff --git a/src/test2.c b/src/test2.c
+index 9afce7b7af..8f1db5125b 100644
+--- a/src/test2.c
++++ b/src/test2.c
+@@ -65,6 +65,9 @@ static int SQLITE_TCLAPI pager_open(
+   sqlite3PagerSetCachesize(pPager, nPage);
+   pageSize = test_pagesize;
+   sqlite3PagerSetPagesize(pPager, &pageSize, -1);
++#ifdef __CHERI_PURE_CAPABILITY__
++  sqlite3TestRegisterPtr(pPager); /* AP81: preserve provenance across %p round-trip */
++#endif
+   sqlite3_snprintf(sizeof(zBuf),zBuf,"%p",pPager);
+   Tcl_AppendResult(interp, zBuf, NULL);
+   return TCL_OK;
+@@ -328,6 +331,9 @@ static int SQLITE_TCLAPI page_get(
+     Tcl_AppendResult(interp, sqlite3ErrName(rc), NULL);
+     return TCL_ERROR;
+   }
++#ifdef __CHERI_PURE_CAPABILITY__
++  sqlite3TestRegisterPtr(pPage); /* AP81: preserve provenance across %p round-trip */
++#endif
+   sqlite3_snprintf(sizeof(zBuf),zBuf,"%p",pPage);
+   Tcl_AppendResult(interp, zBuf, NULL);
+   return TCL_OK;
+@@ -358,6 +364,9 @@ static int SQLITE_TCLAPI page_lookup(
+   if( Tcl_GetInt(interp, argv[2], &pgno) ) return TCL_ERROR;
+   pPage = sqlite3PagerLookup(pPager, pgno);
+   if( pPage ){
++#ifdef __CHERI_PURE_CAPABILITY__
++    sqlite3TestRegisterPtr(pPage); /* AP81: preserve provenance across %p round-trip */
++#endif
+     sqlite3_snprintf(sizeof(zBuf),zBuf,"%p",pPage);
+     Tcl_AppendResult(interp, zBuf, NULL);
+   }
+diff --git a/src/test3.c b/src/test3.c
+index 8fbb96a80d..1fd16ab19b 100644
+--- a/src/test3.c
++++ b/src/test3.c
+@@ -70,6 +70,9 @@ static int SQLITE_TCLAPI btree_open(
+     return TCL_ERROR;
+   }
+   sqlite3BtreeSetCacheSize(pBt, nCache);
++#ifdef __CHERI_PURE_CAPABILITY__
++  sqlite3TestRegisterPtr(pBt); /* AP81: preserve provenance across %p round-trip */
++#endif
+   sqlite3_snprintf(sizeof(zBuf), zBuf,"%p", pBt);
+   Tcl_AppendResult(interp, zBuf, NULL);
+   return TCL_OK;
+@@ -233,6 +236,9 @@ static int SQLITE_TCLAPI btree_cursor(
+     Tcl_AppendResult(interp, sqlite3ErrName(rc), NULL);
+     return TCL_ERROR;
+   }
++#ifdef __CHERI_PURE_CAPABILITY__
++  sqlite3TestRegisterPtr(pCur); /* AP81: preserve provenance across %p round-trip */
++#endif
+   sqlite3_snprintf(sizeof(zBuf), zBuf,"%p", pCur);
+   Tcl_AppendResult(interp, zBuf, NULL);
+   return SQLITE_OK;
+@@ -540,6 +546,9 @@ static int SQLITE_TCLAPI btree_from_db(
+   assert( db );
+ 
+   pBt = db->aDb[iDb].pBt;
++#ifdef __CHERI_PURE_CAPABILITY__
++  sqlite3TestRegisterPtr(pBt); /* AP81: preserve provenance across %p round-trip */
++#endif
+   sqlite3_snprintf(sizeof(zBuf), zBuf, "%p", pBt);
+   Tcl_SetResult(interp, zBuf, TCL_VOLATILE);
+   return TCL_OK;
+diff --git a/src/test_blob.c b/src/test_blob.c
+index ae5a734179..bcdb409839 100644
+--- a/src/test_blob.c
++++ b/src/test_blob.c
+@@ -24,6 +24,9 @@ extern const char *sqlite3ErrName(int);
+ /* From test1.c: */
+ extern int getDbPointer(Tcl_Interp *interp, const char *zA, sqlite3 **ppDb);
+ extern void *sqlite3TestTextToPtr(const char *z);
++#ifdef __CHERI_PURE_CAPABILITY__
++extern void sqlite3TestRegisterPtr(void *p);
++#endif
+ 
+ /*
+ ** Return a pointer to a buffer containing a text representation of the
+@@ -32,6 +35,9 @@ extern void *sqlite3TestTextToPtr(const char *z);
+ */
+ static char *ptrToText(void *p){
+   static char buf[100];
++#ifdef __CHERI_PURE_CAPABILITY__
++  sqlite3TestRegisterPtr(p); /* AP81: preserve provenance across %p round-trip */
++#endif
+   sqlite3_snprintf(sizeof(buf)-1, buf, "%p", p);
+   return buf;
+ }
+diff --git a/src/test_malloc.c b/src/test_malloc.c
+index 68b2c367da..39994659c5 100644
+--- a/src/test_malloc.c
++++ b/src/test_malloc.c
+@@ -235,6 +235,16 @@ extern const char *sqlite3ErrName(int);
+ ** Transform pointers to text and back again
+ */
+ static void pointerToText(void *p, char *z){
++#ifdef __CHERI_PURE_CAPABILITY__
++  /* AP81/AP15: on purecap a pointer is a 16-byte capability; the sizeof()
++  ** branches below match neither u64 nor u32 (so the original asserts out and
++  ** leaves the output/pointer garbage). Register the live capability in the
++  ** harness provenance registry and print its address; textToPointer()
++  ** recovers the tagged capability via sqlite3TestTextToPtr(). */
++  if( p==0 ){ strcpy(z, "0"); return; }
++  sqlite3TestRegisterPtr(p);
++  sqlite3_snprintf(100, z, "%p", p);
++#else
+   static const char zHex[] = "0123456789abcdef";
+   int i, k;
+   unsigned int u;
+@@ -256,17 +266,36 @@ static void pointerToText(void *p, char *z){
+     n >>= 4;
+   }
+   z[sizeof(p)*2] = 0;
++#endif
+ }
+ static int hexToInt(int h){
+   if( h>='0' && h<='9' ){
+     return h - '0';
+   }else if( h>='a' && h<='f' ){
+     return h - 'a' + 10;
++  }else if( h>='A' && h<='F' ){
++    /* AP81: on purecap, pointerToText() emits the address via "%p", which SQLite
++    ** renders in UPPERCASE hex; accept it so textToPointer() does not reject every
++    ** pointer (otherwise sqlite3_free fails -> memsubsys2 accounting cascade). */
++    return h - 'A' + 10;
+   }else{
+     return -1;
+   }
+ }
+ static int textToPointer(const char *z, void **pp){
++#ifdef __CHERI_PURE_CAPABILITY__
++  /* AP81/AP15: validate the hex, then recover the tagged capability from the
++  ** harness provenance registry (populated by pointerToText above). */
++  const char *zc = z;
++  int i;
++  if( zc[0]=='0' && zc[1]=='x' ) zc += 2;
++  for(i=0; i<(int)sizeof(void*)*2 && zc[i]; i++){
++    if( hexToInt(zc[i])<0 ) return TCL_ERROR;
++  }
++  if( zc[i]!=0 ) return TCL_ERROR;
++  *pp = sqlite3TestTextToPtr(z);
++  return TCL_OK;
++#else
+   sqlite3_uint64 n = 0;
+   int i;
+   unsigned int u;
+@@ -286,6 +315,7 @@ static int textToPointer(const char *z, void **pp){
+     assert( 0 );
+   }
+   return TCL_OK;
++#endif
+ }
+ 
+ /*
+diff --git a/src/test_mutex.c b/src/test_mutex.c
+index de064de4c4..e53f14da96 100644
+--- a/src/test_mutex.c
++++ b/src/test_mutex.c
+@@ -317,6 +317,9 @@ static int SQLITE_TCLAPI test_alloc_mutex(
+   sqlite3_mutex *p = sqlite3_mutex_alloc(SQLITE_MUTEX_FAST);
+   char zBuf[100];
+   sqlite3_mutex_free(p);
++#ifdef __CHERI_PURE_CAPABILITY__
++  sqlite3TestRegisterPtr(p); /* AP81: preserve provenance across %p round-trip */
++#endif
+   sqlite3_snprintf(sizeof(zBuf), zBuf, "%p", p);
+   Tcl_AppendResult(interp, zBuf, (char*)0);
+ #endif
+diff --git a/src/test_quota.c b/src/test_quota.c
+index 3eeacc7e77..da64271e6f 100644
+--- a/src/test_quota.c
++++ b/src/test_quota.c
+@@ -1543,6 +1543,10 @@ static int SQLITE_TCLAPI test_quota_fopen(
+   zFilename = Tcl_GetString(objv[1]);
+   zMode = Tcl_GetString(objv[2]);
+   p = sqlite3_quota_fopen(zFilename, zMode);
++#ifdef __CHERI_PURE_CAPABILITY__
++  { extern void sqlite3TestRegisterPtr(void*); /* from test1.c */
++    sqlite3TestRegisterPtr(p); } /* AP81: preserve provenance across %p round-trip */
++#endif
+   sqlite3_snprintf(sizeof(zReturn), zReturn, "%p", p);
+   Tcl_SetResult(interp, zReturn, TCL_VOLATILE);
+   return TCL_OK;
+diff --git a/src/test_syscall.c b/src/test_syscall.c
+index 35c303f8ee..43baee04ce 100644
+--- a/src/test_syscall.c
++++ b/src/test_syscall.c
+@@ -414,7 +414,15 @@ static void *ts_mremap(void *a, size_t b, size_t c, int d, ...){
+     return MAP_FAILED;
+   }
+   va_start(ap, d);
++#ifdef __CHERI_PURE_CAPABILITY__
++  /* mremap's 5th argument (void *new_address) is only passed when the flags
++  ** include MREMAP_FIXED. Reading an absent variadic capability argument is UB
++  ** and faults on purecap (CHERITAG); guard the va_arg on the flag. */
++  pArg = (d & MREMAP_FIXED) ? va_arg(ap, void *) : 0;
++#else
+   pArg = va_arg(ap, void *);
++#endif
++  va_end(ap);
+   return orig_mremap(a, b, c, d, pArg);
+ }
+ 
+diff --git a/src/vdbeInt.h b/src/vdbeInt.h
+index 24c422f792..0879a8a64b 100644
+--- a/src/vdbeInt.h
++++ b/src/vdbeInt.h
+@@ -141,10 +141,10 @@ struct VdbeCursor {
+ /*
+ ** The size (in bytes) of a VdbeCursor object that has an nField value of N
+ ** or less.  The value of SZ_VDBECURSOR(n) is guaranteed to be a multiple
+-** of 8.
++** of 8 (or 16 under CHERI purecap).
+ */
+ #define SZ_VDBECURSOR(N) \
+-    (ROUND8(offsetof(VdbeCursor,aType)) + ((N)+1)*sizeof(u64))
++    ROUND8(ROUND8(offsetof(VdbeCursor,aType)) + ((N)+1)*sizeof(u64))
+ 
+ /* Return true if P is a null-only cursor
+ */

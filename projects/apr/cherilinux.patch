@@ -1,0 +1,112 @@
+diff --git a/dso/unix/dso.c b/dso/unix/dso.c
+index fdd56f1d3..bde48e9a7 100644
+--- a/dso/unix/dso.c
++++ b/dso/unix/dso.c
+@@ -169,10 +169,15 @@ APR_DECLARE(apr_status_t) apr_dso_unload(apr_dso_handle_t *handle)
+     return apr_pool_cleanup_run(handle->pool, handle, dso_cleanup);
+ }
+ 
+-APR_DECLARE(apr_status_t) apr_dso_sym(apr_dso_handle_sym_t *ressym, 
++APR_DECLARE(apr_status_t) apr_dso_sym(apr_dso_handle_sym_t *ressym,
+                                       apr_dso_handle_t *handle, 
+                                       const char *symname)
+ {
++    if (handle->handle == NULL) {
++        handle->errormsg = "DSO not loaded";
++        return APR_ESYMNOTFOUND;
++    }
++
+ #if defined(DSO_USE_SHL)
+     void *symaddr = NULL;
+     int status;
+diff --git a/include/apr.h.in b/include/apr.h.in
+index 637ed3877..159590c3b 100644
+--- a/include/apr.h.in
++++ b/include/apr.h.in
+@@ -263,6 +263,23 @@ extern "C" {
+ #define APR_HAS_FCNTL_SERIALIZE           @hasfcntlser@
+ #define APR_HAS_PROC_PTHREAD_SERIALIZE    @hasprocpthreadser@
+ 
++/*
++ * CHERI purecap: pthread_mutex_t contains capability fields (volatile void *)
++ * which cannot be stored in MAP_SHARED memory (CHERIPERM 0xd fault).  The
++ * proc_pthread mechanism places a pthread_mutex_t in mmap(MAP_SHARED) for
++ * cross-process locking, so it is fundamentally incompatible with CHERI.
++ * Fall back to POSIX semaphores (sem_open/sem_post/sem_wait) which use
++ * kernel-managed state and never store capabilities in shared memory.
++ */
++#ifdef __CHERI_PURE_CAPABILITY__
++#undef  APR_USE_PROC_PTHREAD_SERIALIZE
++#define APR_USE_PROC_PTHREAD_SERIALIZE    0
++#undef  APR_HAS_PROC_PTHREAD_SERIALIZE
++#define APR_HAS_PROC_PTHREAD_SERIALIZE    0
++#undef  APR_USE_POSIXSEM_SERIALIZE
++#define APR_USE_POSIXSEM_SERIALIZE        1
++#endif
++
+ #define APR_PROCESS_LOCK_IS_GLOBAL        @proclockglobal@
+ 
+ #define APR_HAVE_CORKABLE_TCP   @have_corkable_tcp@ 
+@@ -391,7 +408,10 @@ typedef  @off_t_value@           apr_off_t;
+ typedef  @socklen_t_value@       apr_socklen_t;
+ typedef  @ino_t_value@           apr_ino_t;
+ 
+-#if APR_SIZEOF_VOIDP == 8
++#if defined(__CHERI_PURE_CAPABILITY__)
++#include <stdint.h>
++typedef  uintptr_t               apr_uintptr_t;
++#elif APR_SIZEOF_VOIDP == 8
+ typedef  apr_uint64_t            apr_uintptr_t;
+ #else
+ typedef  apr_uint32_t            apr_uintptr_t;
+diff --git a/include/apr_general.h b/include/apr_general.h
+index 48d8b8912..32fcc78ef 100644
+--- a/include/apr_general.h
++++ b/include/apr_general.h
+@@ -144,7 +144,11 @@ int strncasecmp(const char *a, const char *b, size_t n);
+     (((size) + ((boundary) - 1)) & ~((boundary) - 1))
+ 
+ /** Default alignment */
++#if defined(__CHERI_PURE_CAPABILITY__)
++#define APR_ALIGN_DEFAULT(size) APR_ALIGN(size, 16)
++#else
+ #define APR_ALIGN_DEFAULT(size) APR_ALIGN(size, 8)
++#endif
+ 
+ 
+ /**
+diff --git a/strings/apr_snprintf.c b/strings/apr_snprintf.c
+index 4acbe2fa5..d5b856a1b 100644
+--- a/strings/apr_snprintf.c
++++ b/strings/apr_snprintf.c
+@@ -1114,9 +1114,9 @@ APR_DECLARE(int) apr_vformatter(int (*flush_func)(apr_vformatter_buff_t *),
+                  * don't handle "%p".
+                  */
+                 case 'p':
+-#if APR_SIZEOF_VOIDP == 8
+-                    if (sizeof(void *) <= sizeof(apr_uint64_t)) {
+-                        ui_quad = (apr_uint64_t) va_arg(ap, void *);
++#if APR_SIZEOF_VOIDP >= 8
++                    if (sizeof(apr_uintptr_t) >= sizeof(apr_uint64_t)) {
++                        ui_quad = (apr_uint64_t)(apr_uintptr_t) va_arg(ap, void *);
+                         s = conv_p2_quad(ui_quad, 4, 'x',
+                                 &num_buf[NUM_BUF_SIZE], &s_len);
+                     }
+diff --git a/tables/apr_hash.c b/tables/apr_hash.c
+index 0bf4d28c2..a623801d0 100644
+--- a/tables/apr_hash.c
++++ b/tables/apr_hash.c
+@@ -103,8 +103,13 @@ APR_DECLARE(apr_hash_t *) apr_hash_make(apr_pool_t *pool)
+     ht->free = NULL;
+     ht->count = 0;
+     ht->max = INITIAL_MAX;
++#if defined(__CHERI_PURE_CAPABILITY__)
++    ht->seed = (unsigned int)((now >> 32) ^ now ^ (ptraddr_t)pool ^
++                              (ptraddr_t)ht ^ (ptraddr_t)&now) - 1;
++#else
+     ht->seed = (unsigned int)((now >> 32) ^ now ^ (apr_uintptr_t)pool ^
+                               (apr_uintptr_t)ht ^ (apr_uintptr_t)&now) - 1;
++#endif
+     ht->array = alloc_array(ht, ht->max);
+     ht->hash_func = NULL;
+ 

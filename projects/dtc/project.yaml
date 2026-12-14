@@ -1,0 +1,56 @@
+#
+# Copyright (c) 2026 Smart Information Flow Technologies, LLC
+# SPDX-License-Identifier: MIT
+#
+# This material is based upon work supported by DARPA and NIWC PAC under Contract
+# No. N66001-25-C-4001.
+#
+# Disclaimer: Any opinions, findings and conclusions or recommendations expressed in
+# this material are those of the author(s) and do not necessarily reflect the views of
+# DARPA and NIWC PAC.
+#
+# DISTRIBUTION STATEMENT A. Approved for public release. Distribution is unlimited.
+#
+
+name: dtc
+homepage: https://github.com/dgibson/dtc
+
+upstream:
+  repo: https://github.com/dgibson/dtc.git
+  ref: "8f48565e5cfedc74d3f7512f1e0188e9d85dc1de"
+  version: "1.8.1"
+
+language: c
+license: GPL-2.0-only
+
+difficulty: low
+status: ported
+cross_compile: false
+
+deps: []
+
+anti_patterns: [AP01, AP03, AP07, AP17]
+
+ported_with: cheri-pit@0.1.0
+maintainer: SIFT
+
+# Generated deterministically by the finalizer — DO NOT hand-edit.
+# git diff --numstat 8f48565e5cfedc74d3f7512f1e0188e9d85dc1de..HEAD:
+#   files_changed=5 insertions=22 deletions=15
+# Test results from port-notes: 2068/2068 pass, 0 CHERI faults
+metrics:
+  files_changed: 5
+  insertions: 22
+  deletions: 15
+  tests_passing: 2068
+  tests_total: 2068
+  cheri_faults: 0
+validation:
+  verdict: success
+  recipe_hash: 9f4744c27e4031060c6455ff7620b9acb0004aba4b0a2a7d70a7b9d139e74cf6
+  validated_at: '2026-10-07T20:24:21+00:00'
+  base_image_digest: sha256:be21800c345bf8e740704383739d3ec1c775b3a9ef271931856e3c89681ceb4e
+  runner: gitlab-ci:job/105804
+
+# Test time limit: measured under 3 min on Morello LLVM 1.9 in CI (Oct 2026), ~3x margin, min 15m.
+test_timeout: 15m

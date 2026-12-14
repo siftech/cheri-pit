@@ -1,0 +1,40 @@
+#!/bin/bash
+
+#
+# Copyright (c) 2026 Smart Information Flow Technologies, LLC
+# SPDX-License-Identifier: MIT
+#
+# This material is based upon work supported by DARPA and NIWC PAC under Contract
+# No. N66001-25-C-4001.
+#
+# Disclaimer: Any opinions, findings and conclusions or recommendations expressed in
+# this material are those of the author(s) and do not necessarily reflect the views of
+# DARPA and NIWC PAC.
+#
+# DISTRIBUTION STATEMENT A. Approved for public release. Distribution is unlimited.
+#
+
+# {TARGET_NAME} — install step for the dependency-provider mechanism.
+#
+# GENERATE THIS FILE ONLY FOR A LIBRARY PORT (one other ports link against). Its presence is the
+# self-registration marker: it makes project.yaml `kind: library`, causes the base image to bake
+# this port's recipe into /opt/cheri-deps/recipes/, and lets a dependent port install it with
+#   RUN /opt/cheri-deps/build-dep.sh {TARGET_NAME}
+# build-dep.sh runs build.sh first, then this script, from the built source root. Do NOT create an
+# install.sh for an application port.
+#
+# Install the static lib(s) + public headers into $PREFIX (the purecap sysroot). Prefer copying
+# the exact artifacts build.sh produced (build.sh's configure may set no --prefix); use `make
+# install`/`install_dev` only if the port's build system installs cleanly to $PREFIX.
+set -euo pipefail
+PREFIX="${1:-/morello/musl}"
+
+# Fail early if build.sh hasn't produced the artifacts yet.
+for f in {STATIC_LIBS}; do          # e.g. libfoo.a
+    [ -f "$f" ] || { echo "ERROR: expected build artifact '$f' not found — run build.sh first" >&2; exit 1; }
+done
+
+install -d "$PREFIX/lib" "$PREFIX/include"
+install -m 644 {STATIC_LIBS} "$PREFIX/lib/"        # e.g. libfoo.a
+install -m 644 {PUBLIC_HEADERS} "$PREFIX/include/" # e.g. foo.h  (or: cp -a include/foo "$PREFIX/include/foo")
+echo "{TARGET_NAME}: installed to $PREFIX"

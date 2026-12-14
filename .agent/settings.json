@@ -1,0 +1,67 @@
+{
+  "extraKnownMarketplaces": {
+    "cheri-pit": {
+      "source": {
+        "source": "directory",
+        "path": "."
+      }
+    }
+  },
+  "enabledPlugins": {
+    "cheri-pit@cheri-pit": true
+  },
+  "permissions": {
+    "allow": [
+      "Bash(/morello/llvm/bin/clang:*)",
+      "Bash(/morello/bin/morello_elf:*)",
+      "Bash(/morello/gdb/bin/gdb:*)",
+      "Bash(make:*)",
+      "Bash(make clean:*)",
+      "Bash(cmake:*)",
+      "Bash(git:*)",
+      "Bash(ls:*)",
+      "Bash(find:*)",
+      "Bash(wc:*)",
+      "Bash(test:*)",
+      "Bash(head:*)",
+      "Bash(tail:*)",
+      "Bash(diff:*)",
+      "Bash(patch:*)",
+      "Bash(strace:*)",
+      "Bash(bash:*)",
+      "Bash(mkdir:*)",
+      "Bash(cp:*)",
+      "Bash(mv:*)",
+      "Bash(chmod:*)",
+      "Bash(cat:*)",
+      "Bash(objdump:*)",
+      "Bash(readelf:*)",
+      "Bash(command -v:*)",
+      "Bash(python3:*)",
+      "Bash(pip3 install:*)",
+      "Bash(apt-get:*)",
+      "Bash(echo:*)",
+      "Bash(sort:*)",
+      "Bash(uniq:*)",
+      "Bash(tr:*)",
+      "Bash(cut:*)",
+      "Bash(sed:*)",
+      "Bash(awk:*)",
+      "Bash(sha256sum:*)",
+      "Bash(file:*)",
+      "Bash(stat:*)",
+      "Bash(uname:*)",
+      "Bash(env:*)",
+      "Bash(which:*)",
+      "Bash(printf:*)",
+      "Bash(tee:*)",
+      "Bash(xargs:*)",
+      "Bash(cd:*)",
+      "Bash(pwd:*)",
+      "Bash(docker build:*)",
+      "Bash(docker run:*)",
+      "Bash(mdbook:*)",
+      "WebSearch"
+    ]
+  }
+}

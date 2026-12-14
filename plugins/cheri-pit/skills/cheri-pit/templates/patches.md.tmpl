@@ -1,0 +1,34 @@
+# {TARGET_NAME} — CHERI Linux (Morello) Port Patches
+
+**Project**: {TARGET_NAME}
+**Total files changed**: {FILE_COUNT}
+**Lines added/removed**: +{LINES_ADDED} / -{LINES_REMOVED}
+**Patch file**: `cherilinux.patch`
+
+## Summary
+
+{SUMMARY — brief description of the core CHERI problems addressed and the porting approach}
+
+## Design Decisions
+
+{DECISIONS — key architectural choices: features disabled, dependency handling, alignment strategy, etc.}
+
+## Changed Files
+
+### `{FILE_PATH}`
+
+**Change type**: {e.g., pointer-integer cast fix, alignment fix, configure fix, musl compatibility}
+
+**What**: {description of what was changed}
+
+**Why**: {why CHERI purecap requires this change}
+
+<!-- Repeat for each changed file -->
+
+## Disabled Features
+
+{LIST — features that were disabled and why, e.g., "TLS support: OpenSSL not available in musl purecap sysroot"}
+
+## Known Limitations
+
+{LIST — any remaining issues, edge cases, or untested paths}

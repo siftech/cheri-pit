@@ -1,0 +1,15 @@
+diff --git a/src/example.c b/src/example.c
+index 1111111..2222222 100644
+--- a/src/example.c
++++ b/src/example.c
+@@ -8,8 +8,8 @@ static int example_hash(const void *ptr)
+ {
+     /* AP01: casting a pointer to `unsigned long` truncates the 128-bit capability to
+      * its 64-bit address and destroys the tag. Use ptraddr_t for address arithmetic. */
+-    unsigned long addr = (unsigned long)ptr;
+-    return (int)(addr >> 4);
++    ptraddr_t addr = (ptraddr_t)ptr;
++    return (int)(addr >> 4);
+ }
+
+ /* This is the annotated EXAMPLE recipe. `cherilinux.patch` is the unified diff of all source

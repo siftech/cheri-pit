@@ -1,0 +1,188 @@
+diff --git a/lib/mprintf.c b/lib/mprintf.c
+index 6eaea66b70..a3ed723d1e 100644
+--- a/lib/mprintf.c
++++ b/lib/mprintf.c
+@@ -927,7 +927,14 @@ static bool out_pointer(void *userp,
+ {
+   /* Generic pointer. */
+   if(ptr) {
++#if defined(__CHERI_PURE_CAPABILITY__)
++    /* On CHERI purecap a pointer is a 128-bit capability; a plain (size_t) cast
++       warns -Wcheri-capability-misuse (capability-to-integer truncation). For %p
++       display we only need the integer address, so extract it explicitly. */
++    size_t num = (size_t)__builtin_cheri_address_get(ptr);
++#else
+     size_t num = (size_t)ptr;
++#endif
+ 
+     /* If the pointer is not NULL, write it as a %#x spec. */
+     p->flags |= FLAGS_HEX | FLAGS_ALT;
+diff --git a/tests/libtest/lib650.c b/tests/libtest/lib650.c
+index 0d3c419986..d6ff879e5c 100644
+--- a/tests/libtest/lib650.c
++++ b/tests/libtest/lib650.c
+@@ -89,7 +89,18 @@ static CURLcode test_lib650(const char *URL)
+   formarray[0].option = CURLFORM_PTRCONTENTS;
+   formarray[0].value = testdata;
+   formarray[1].option = CURLFORM_CONTENTSLENGTH;
++#if defined(__CHERI_PURE_CAPABILITY__)
++  /* The legacy form-array ABI carries an integer length through the char* value
++     slot; curl_formadd reads it back as an integer via form_int_arg()
++     ((long)(uintptr_t)avalue in lib/formdata.c) and never dereferences it. On
++     CHERI a direct (size_t)->pointer cast is a provenance-free integer-to-pointer
++     conversion (-Wcheri-capability-misuse); route through uintptr_t (a
++     capability-carrying integer) to match form_int_arg's own idiom. The value is
++     only ever read back as an integer, so the (untagged) pointer is never used. */
++  formarray[1].value = (char *)(uintptr_t)contentlength;
++#else
+   formarray[1].value = (char *)(size_t)contentlength;
++#endif
+   formarray[2].option = CURLFORM_END;
+   formarray[2].value = NULL;
+   formrc = curl_formadd(&formpost,
+diff --git a/tests/server/dnsd.c b/tests/server/dnsd.c
+index 9da4eefce8..fca63701e0 100644
+--- a/tests/server/dnsd.c
++++ b/tests/server/dnsd.c
+@@ -867,7 +867,15 @@ static int test_dnsd(int argc, const char **argv)
+   else {
+     memset(&me.sa6, 0, sizeof(me.sa6));
+     me.sa6.sin6_family = AF_INET6;
++#ifdef __CHERI_PURE_CAPABILITY__
++    /* sin6_addr was already zeroed by the memset above and in6addr_any is all-zero
++       (IN6ADDR_ANY_INIT). On this Morello-Linux/musl purecap target a reference to the
++       libc const global in6addr_any resolves to an UNTAGGED capability (NULL DDC), so the
++       struct-copy memcpy tag-faults at server startup (SEGV_CPERR). memset is identical. */
++    memset(&me.sa6.sin6_addr, 0, sizeof(me.sa6.sin6_addr));
++#else
+     me.sa6.sin6_addr = in6addr_any;
++#endif
+     me.sa6.sin6_port = htons(port);
+     rc = bind(sock, &me.sa, sizeof(me.sa6));
+   }
+diff --git a/tests/server/rtspd.c b/tests/server/rtspd.c
+index 31820008f0..58658a7bd1 100644
+--- a/tests/server/rtspd.c
++++ b/tests/server/rtspd.c
+@@ -1145,7 +1145,15 @@ static int test_rtspd(int argc, const char *argv[])
+   else {
+     memset(&me.sa6, 0, sizeof(me.sa6));
+     me.sa6.sin6_family = AF_INET6;
++#ifdef __CHERI_PURE_CAPABILITY__
++    /* sin6_addr was already zeroed by the memset above and in6addr_any is all-zero
++       (IN6ADDR_ANY_INIT). On this Morello-Linux/musl purecap target a reference to the
++       libc const global in6addr_any resolves to an UNTAGGED capability (NULL DDC), so the
++       struct-copy memcpy tag-faults at server startup (SEGV_CPERR). memset is identical. */
++    memset(&me.sa6.sin6_addr, 0, sizeof(me.sa6.sin6_addr));
++#else
+     me.sa6.sin6_addr = in6addr_any;
++#endif
+     me.sa6.sin6_port = htons(port);
+     rc = bind(sock, &me.sa, sizeof(me.sa6));
+   }
+diff --git a/tests/server/sws.c b/tests/server/sws.c
+index c2f62384b8..dcbf531de3 100644
+--- a/tests/server/sws.c
++++ b/tests/server/sws.c
+@@ -2186,7 +2186,15 @@ static int test_sws(int argc, const char *argv[])
+   case AF_INET6:
+     memset(&me.sa6, 0, sizeof(me.sa6));
+     me.sa6.sin6_family = AF_INET6;
++#ifdef __CHERI_PURE_CAPABILITY__
++    /* sin6_addr was already zeroed by the memset above and in6addr_any is all-zero
++       (IN6ADDR_ANY_INIT). On this Morello-Linux/musl purecap target a reference to the
++       libc const global in6addr_any resolves to an UNTAGGED capability (NULL DDC), so the
++       struct-copy memcpy tag-faults at server startup (SEGV_CPERR). memset is identical. */
++    memset(&me.sa6.sin6_addr, 0, sizeof(me.sa6.sin6_addr));
++#else
+     me.sa6.sin6_addr = in6addr_any;
++#endif
+     me.sa6.sin6_port = htons(port);
+     rc = bind(sock, &me.sa, sizeof(me.sa6));
+     break;
+diff --git a/tests/server/tftpd.c b/tests/server/tftpd.c
+index 44e7976f1c..163c5b1601 100644
+--- a/tests/server/tftpd.c
++++ b/tests/server/tftpd.c
+@@ -1150,7 +1150,15 @@ static int test_tftpd(int argc, const char **argv)
+   else {
+     memset(&me.sa6, 0, sizeof(me.sa6));
+     me.sa6.sin6_family = AF_INET6;
++#ifdef __CHERI_PURE_CAPABILITY__
++    /* sin6_addr was already zeroed by the memset above and in6addr_any is all-zero
++       (IN6ADDR_ANY_INIT). On this Morello-Linux/musl purecap target a reference to the
++       libc const global in6addr_any resolves to an UNTAGGED capability (NULL DDC), so the
++       struct-copy memcpy tag-faults at server startup (SEGV_CPERR). memset is identical. */
++    memset(&me.sa6.sin6_addr, 0, sizeof(me.sa6.sin6_addr));
++#else
+     me.sa6.sin6_addr = in6addr_any;
++#endif
+     me.sa6.sin6_port = htons(port);
+     rc = bind(sock, &me.sa, sizeof(me.sa6));
+   }
+diff --git a/tests/server/util.c b/tests/server/util.c
+index 3a76d27697..0b79f31bd2 100644
+--- a/tests/server/util.c
++++ b/tests/server/util.c
+@@ -804,7 +804,15 @@ curl_socket_t sockdaemon(curl_socket_t sock,
+   case AF_INET6:
+     memset(&listener.sa6, 0, sizeof(listener.sa6));
+     listener.sa6.sin6_family = AF_INET6;
++#ifdef __CHERI_PURE_CAPABILITY__
++    /* sin6_addr was already zeroed by the memset above and in6addr_any is all-zero
++       (IN6ADDR_ANY_INIT). On this Morello-Linux/musl purecap target a reference to the
++       libc const global in6addr_any resolves to an UNTAGGED capability (NULL DDC), so the
++       struct-copy memcpy tag-faults at server startup (SEGV_CPERR). memset is identical. */
++    memset(&listener.sa6.sin6_addr, 0, sizeof(listener.sa6.sin6_addr));
++#else
+     listener.sa6.sin6_addr = in6addr_any;
++#endif
+     listener.sa6.sin6_port = htons(*listenport);
+     rc = bind(sock, &listener.sa, sizeof(listener.sa6));
+     break;
+diff --git a/tests/unit/unit3214.c b/tests/unit/unit3214.c
+index 8f22f53cc6..e6a6021dd2 100644
+--- a/tests/unit/unit3214.c
++++ b/tests/unit/unit3214.c
+@@ -39,7 +39,32 @@ static void checksize(const char *name, size_t size, size_t allowed)
+   }
+ }
+ 
+-/* the maximum sizes we allow specific structs to grow to */
++/* the maximum sizes we allow specific structs to grow to.
++ *
++ * These budgets are architecture-dependent (see the comment above the public
++ * structs below). On CHERI purecap (Morello) every pointer is a 128-bit (16-byte)
++ * capability instead of an 8-byte word, so every pointer-bearing struct is
++ * legitimately larger — this is the correct ABI, not bloat. The capability-ABI
++ * budgets below cover the true purecap sizes (measured on Morello) while still
++ * guarding against unexpected future growth. The non-CHERI budgets are unchanged.
++ */
++#ifdef __CHERI_PURE_CAPABILITY__
++#define MAX_CURL_EASY           8400
++#define MAX_CONNECTDATA         1700
++#define MAX_CURL_MULTI          1320
++#define MAX_CURL_HTTPPOST       224
++#define MAX_CURL_SLIST          32
++#define MAX_CURL_KHKEY          32
++#define MAX_CURL_HSTSENTRY      48
++#define MAX_CURL_INDEX          16
++#define MAX_CURL_MIME           144
++#define MAX_CURL_MIMEPART       592
++#define MAX_CURL_CERTINFO       32
++#define MAX_CURL_TLSSESSIONINFO 32
++#define MAX_CURL_BLOB           32
++#define MAX_CURLMSG             48
++#define MAX_CURL_HEADER         80
++#else
+ #define MAX_CURL_EASY           5370
+ #define MAX_CONNECTDATA         1300
+ #define MAX_CURL_MULTI          850
+@@ -55,6 +80,7 @@ static void checksize(const char *name, size_t size, size_t allowed)
+ #define MAX_CURL_BLOB           24
+ #define MAX_CURLMSG             24
+ #define MAX_CURL_HEADER         48
++#endif
+ 
+ static CURLcode test_unit3214(const char *arg)
+ {

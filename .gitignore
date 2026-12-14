@@ -1,0 +1,35 @@
+# Ephemeral scratch source trees cloned during a port (never committed)
+_work/
+
+# Build/test logs produced during porting
+*.log
+
+# Scout reconnaissance temp files — merged into port-notes by the scribe, then deleted by the
+# finalizer. This is a backstop so a stray one is never committed (validate-port.sh also rejects them).
+projects/*/*-scout-*.md
+
+# Batch port test results
+test-results/
+
+# mdBook build output
+guide/book/
+
+# Local editor / OS noise
+.DS_Store
+*.swp
+
+# Python bytecode caches
+__pycache__/
+*.pyc
+
+# Local agent state (not part of the published plugin). The runtime-name links and local agent
+# state are git-excluded by scripts/link-runtime-dirs.sh (.git/info/exclude).
+.agent/settings.local.json
+
+# Development scaffolding: the hook/agent runtime probe (tools/probe/).
+# Deliberately never tracked. It exists only to answer questions about undocumented agent runtime
+# behaviour during development -- hook scoping, PostToolUse payload field names, whether hooks
+# reach sub-agents -- and is not part of the plugin that ships. Ignoring it rather than merely
+# leaving it untracked makes the exclusion intentional (a stray `git add .` cannot sweep it in)
+# and self-documenting. Note this also means `git clean -fdx` will delete it.
+/tools/

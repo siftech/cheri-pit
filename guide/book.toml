@@ -1,0 +1,35 @@
+#
+# Copyright (c) 2026 Smart Information Flow Technologies, LLC
+# SPDX-License-Identifier: MIT
+# 
+# This material is based upon work supported by DARPA and NIWC PAC under Contract
+# No. N66001-25-C-4001.
+#
+# Disclaimer: Any opinions, findings and conclusions or recommendations expressed in
+# this material are those of the author(s) and do not necessarily reflect the views of
+# DARPA and NIWC PAC.
+#
+# DISTRIBUTION STATEMENT A. Approved for public release. Distribution is unlimited.
+#
+
+[book]
+title = "The CHERI Purecap Porting Guide"
+description = "A field guide to porting C/C++ software to CHERI purecap on ARM Morello: anti-patterns, root-cause fixes, and lessons from real ports."
+authors = ["Noam Benkler", "Steven Johnston"]
+language = "en"
+src = "src"
+
+[output.html]
+git-repository-url = "https://github.com/siftech/cheri-pit"
+edit-url-template = "https://github.com/siftech/cheri-pit/edit/main/guide/{path}"
+site-url = "/cheri-pit/"
+default-theme = "rust"
+preferred-dark-theme = "ayu"
+
+[output.html.search]
+enable = true
+limit-results = 30
+
+[output.html.fold]
+enable = true
+level = 1

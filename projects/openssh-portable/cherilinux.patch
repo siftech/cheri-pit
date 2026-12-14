@@ -1,0 +1,24 @@
+diff --git a/openbsd-compat/setproctitle.c b/openbsd-compat/setproctitle.c
+index e4064323a..8f09befba 100644
+--- a/openbsd-compat/setproctitle.c
++++ b/openbsd-compat/setproctitle.c
+@@ -54,6 +54,19 @@
+ # define SPT_TYPE	SPT_NONE
+ #endif
+ 
++/*
++ * AP17/AP65: On CHERI purecap (Morello), SPT_REUSEARGV writes the process
++ * title into the flat argv[]/environ region, overrunning argv[0]'s per-string
++ * musl bounds -> CHERIBNDERR (si_code 0xc). argv[0]'s capability bounds are
++ * monotonic and cannot be widened, and the ps title is purely cosmetic, so
++ * disable the argv-clobbering implementation on purecap. Every forked sshd
++ * child sets its proc title, so without this each child faults.
++ */
++#ifdef __CHERI_PURE_CAPABILITY__
++# undef SPT_TYPE
++# define SPT_TYPE	SPT_NONE
++#endif
++
+ #ifndef SPT_PADCHAR
+ # define SPT_PADCHAR	'\0'
+ #endif

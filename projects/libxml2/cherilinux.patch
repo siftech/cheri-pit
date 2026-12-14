@@ -1,0 +1,31 @@
+diff --git a/globals.c b/globals.c
+index 8306f94e..206ae14e 100644
+--- a/globals.c
++++ b/globals.c
+@@ -94,9 +94,25 @@ static int lineNumbersDefaultValue = 1;
+  * On Windows, we can't use TLS in static builds. The RegisterWait
+  * callback would run after TLS was deallocated.
+  */
++/*
++ * CHERI purecap (Morello/musl): do NOT use the _Thread_local xmlGlobalState
++ * aggregate. It is a thread-local struct full of capability members (the
++ * malloc/free/genericError/structuredError function pointers, the embedded
++ * xmlError lastError with its pointer fields, the generic/structured error
++ * contexts, treeIndentString). On musl purecap the runtime TLS image of a
++ * 16-byte-aligned __thread aggregate is offset by +16 vs where &globalState
++ * resolves (AP84 TCB-gap defect), and TLSDESC symbol resolution inside the
++ * shared library returns an untagged pointer (AP54). Either way a capability
++ * member reads its neighbor's bytes -> SEGV_CPERR/CHERITAG (reproduced: the
++ * smoke xmllint faults si_code=SEGV_CPERR si_addr=NULL before parsing).
++ * Gating USE_TLS off selects the already-present pthread_key_t backend, which
++ * heap-allocates the per-thread state (a heap allocation carries correct
++ * capability bounds) and installs it via pthread_setspecific. See AP84, AP54.
++ */
+ #if defined(XML_THREAD_LOCAL) && \
+     !defined(__APPLE__) && \
+-    !defined(USE_WAIT_DTOR)
++    !defined(USE_WAIT_DTOR) && \
++    !defined(__CHERI_PURE_CAPABILITY__)
+ #define USE_TLS
+ #endif
+ 

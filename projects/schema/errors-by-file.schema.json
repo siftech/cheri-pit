@@ -1,0 +1,40 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/siftech/cheri-pit/projects/schema/errors-by-file.schema.json",
+  "title": "cheri-pit triage error inventory",
+  "description": "Deterministic per-file error/warning inventory written by cheri-triage from the first build log. Input to partition.sh. Written to _work/<name>/errors-by-file.json.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["target", "generated_from", "total_errors", "total_warnings", "files"],
+  "properties": {
+    "target": { "type": "string" },
+    "generated_from": {
+      "type": "string",
+      "description": "Path to the build log this inventory was derived from."
+    },
+    "total_errors": { "type": "integer", "minimum": 0 },
+    "total_warnings": { "type": "integer", "minimum": 0 },
+    "files": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["path", "errors", "warnings"],
+        "properties": {
+          "path": { "type": "string", "description": "Repo-relative source file path." },
+          "errors": { "type": "integer", "minimum": 0 },
+          "warnings": { "type": "integer", "minimum": 0 },
+          "ap_categories": {
+            "type": "array",
+            "items": { "type": "string", "pattern": "^AP[0-9]{2,}$" }
+          },
+          "includes": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "Headers this file edits/depends on — the header-affinity key for partitioning."
+          }
+        }
+      }
+    }
+  }
+}

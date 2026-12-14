@@ -1,0 +1,3001 @@
+diff --git a/addr2line.c b/addr2line.c
+index 21f7f4c6bb..18c19019ea 100644
+--- a/addr2line.c
++++ b/addr2line.c
+@@ -1943,7 +1943,8 @@ debug_info_read(DebugInfoReader *reader, int num_traces, void **traces,
+         /* kprintf("%d:%tx: %x ",__LINE__,diepos,die.tag); */
+         for (int i=offset; i < num_traces; i++) {
+             uintptr_t addr = (uintptr_t)traces[i];
+-            uintptr_t offset = addr - reader->obj->base_addr + reader->obj->vmaddr;
++            /* AP50: pure address arithmetic (never dereferenced) on uint64_t. */
++            uintptr_t offset = (uint64_t)addr - (uint64_t)reader->obj->base_addr + (uint64_t)reader->obj->vmaddr;
+             uintptr_t saddr = ranges_include(reader, &ranges, offset, &rnglists_header, errout);
+             if (saddr == UINTPTR_MAX) return false;
+             if (saddr) {
+@@ -1960,7 +1961,7 @@ debug_info_read(DebugInfoReader *reader, int num_traces, void **traces,
+                 lines[i].path = reader->obj->path;
+                 lines[i].base_addr = line.base_addr;
+                 lines[i].sname = line.sname;
+-                lines[i].saddr = saddr + reader->obj->base_addr - reader->obj->vmaddr;
++                lines[i].saddr = (uint64_t)saddr + (uint64_t)reader->obj->base_addr - (uint64_t)reader->obj->vmaddr; /* AP50: address arithmetic on uint64_t */
+             }
+         }
+     }
+diff --git a/bignum.c b/bignum.c
+index 7a9a622f4a..8d16792952 100644
+--- a/bignum.c
++++ b/bignum.c
+@@ -6322,7 +6322,7 @@ rb_big_pow(VALUE x, VALUE y)
+             else {
+                 for (mask = FIXNUM_MAX + 1; mask; mask >>= 1) {
+                     if (z) z = bigsq(z);
+-                    if (yy & mask) {
++                    if ((uint64_t)yy & (uint64_t)mask) { /* AP50: capability-typed SIGNED_VALUE bit test on uint64_t */
+                         z = z ? bigtrunc(bigmul0(z, x)) : x;
+                     }
+                 }
+diff --git a/compile.c b/compile.c
+index 99a0d69903..0a06837d6f 100644
+--- a/compile.c
++++ b/compile.c
+@@ -48,7 +48,9 @@
+ #include "insns.inc"
+ #include "insns_info.inc"
+ 
+-#define FIXNUM_INC(n, i) ((n)+(INT2FIX(i)&~FIXNUM_FLAG))
++/* AP50: fixnum immediate arithmetic on capability-typed VALUEs — compute on
++ * uint64_t so the '+' is unambiguously integer, then rebuild the VALUE. */
++#define FIXNUM_INC(n, i) ((VALUE)((uint64_t)(n)+(uint64_t)(INT2FIX(i)&~FIXNUM_FLAG)))
+ #define FIXNUM_OR(n, i) ((n)|INT2FIX(i))
+ 
+ typedef struct iseq_link_element {
+@@ -1047,6 +1049,19 @@ rb_iseq_original_iseq(const rb_iseq_t *iseq) /* cold path */
+   #endif
+ #endif
+ 
++/*
++ * CHERI purecap: capabilities (pointers) are 16 bytes and require
++ * 16-byte alignment.  The bump allocator must pad allocations so that
++ * INSN / LABEL / ADJUST structs containing capability fields land at
++ * 16-byte-aligned addresses.  Without this, BUS_ADRALN faults occur
++ * when storing/loading the LINK_ELEMENT next/prev pointers.
++ */
++#if defined(__CHERI_PURE_CAPABILITY__)
++  #ifndef STRICT_ALIGNMENT
++    #define STRICT_ALIGNMENT
++  #endif
++#endif
++
+ #ifdef STRICT_ALIGNMENT
+   #if defined(HAVE_TRUE_LONG_LONG) && SIZEOF_LONG_LONG > SIZEOF_VALUE
+     #define ALIGNMENT_SIZE SIZEOF_LONG_LONG
+@@ -3105,10 +3120,19 @@ static int
+ iseq_pop_newarray(rb_iseq_t *iseq, INSN *iobj)
+ {
+     switch (OPERAND_AT(iobj, 0)) {
++#ifdef __CHERI_PURE_CAPABILITY__
++      /* CHERI: INT2FIX is a function, not a constant expression. Use raw encoding. */
++      case ((0 << 1) | RUBY_FIXNUM_FLAG): /* empty array */
++#else
+       case INT2FIX(0): /* empty array */
++#endif
+         ELEM_REMOVE(&iobj->link);
+         return TRUE;
++#ifdef __CHERI_PURE_CAPABILITY__
++      case ((1 << 1) | RUBY_FIXNUM_FLAG): /* single element array */
++#else
+       case INT2FIX(1): /* single element array */
++#endif
+         ELEM_REMOVE(&iobj->link);
+         return FALSE;
+       default:
+diff --git a/darray.h b/darray.h
+index 8c4a9d40af..f1a6cdaaaa 100644
+--- a/darray.h
++++ b/darray.h
+@@ -165,7 +165,7 @@ rb_darray_resize_capa_impl(void *ptr_to_ary, size_t new_capa, size_t header_size
+ 
+     // We don't have access to the type of the dynamic array in function context.
+     // Write out result with memcpy to avoid strict aliasing issue.
+-    memcpy(ptr_to_ary, &new_ary, sizeof(new_ary));
++    memcpy(ptr_to_ptr_to_meta, &new_ary, sizeof(new_ary));
+ }
+ 
+ // Internal function
+diff --git a/ext/socket/ancdata.c b/ext/socket/ancdata.c
+index f1e9e42524..b639f00256 100644
+--- a/ext/socket/ancdata.c
++++ b/ext/socket/ancdata.c
+@@ -1356,7 +1356,10 @@ nogvl_recvmsg_func(void *ptr)
+ {
+     struct recvmsg_args_struct *args = ptr;
+     int flags = args->flags;
+-    return (void *)rsock_recvmsg(args->fd, args->msg, flags);
++    /* AP01/AP02: smuggle the ssize_t result through the void* thread-func return
++     * via (VALUE) (an intcap), matching nogvl_sendmsg_func above — a direct
++     * (void*)ssize_t cast warns (provenance-free int -> pointer). */
++    return (void *)(VALUE)rsock_recvmsg(args->fd, args->msg, flags);
+ }
+ 
+ static ssize_t
+diff --git a/gc.c b/gc.c
+index a24e6d33d5..08cc1558f8 100644
+--- a/gc.c
++++ b/gc.c
+@@ -28,6 +28,11 @@
+ #include <stdarg.h>
+ #include <stdio.h>
+ 
++#ifdef __CHERI_PURE_CAPABILITY__
++/* CHERI purecap: malloc_usable_size needs to read chunk header before the
++ * pointer, which is outside capability bounds.  Fall back to hint. */
++# undef HAVE_MALLOC_USABLE_SIZE
++#endif
+ /* MALLOC_HEADERS_BEGIN */
+ #ifndef HAVE_MALLOC_USABLE_SIZE
+ # ifdef _WIN32
+@@ -1776,7 +1781,9 @@ rb_gc_pointer_to_heap_p(VALUE obj)
+ static VALUE
+ id2ref(VALUE objid)
+ {
+-#if SIZEOF_LONG == SIZEOF_VOIDP
++#if defined(__CHERI_PURE_CAPABILITY__)
++#define NUM2PTR(x) NUM2ULL(x)
++#elif SIZEOF_LONG == SIZEOF_VOIDP
+ #define NUM2PTR(x) NUM2ULONG(x)
+ #elif SIZEOF_LONG_LONG == SIZEOF_VOIDP
+ #define NUM2PTR(x) NUM2ULL(x)
+@@ -1825,7 +1832,9 @@ static VALUE
+ rb_find_object_id(void *objspace, VALUE obj, VALUE (*get_heap_object_id)(void *, VALUE))
+ {
+     if (SPECIAL_CONST_P(obj)) {
+-#if SIZEOF_LONG == SIZEOF_VOIDP
++#if defined(__CHERI_PURE_CAPABILITY__)
++        return LL2NUM((SIGNED_VALUE)obj);
++#elif SIZEOF_LONG == SIZEOF_VOIDP
+         return LONG2NUM((SIGNED_VALUE)obj);
+ #else
+         return LL2NUM((SIGNED_VALUE)obj);
+@@ -1838,7 +1847,9 @@ rb_find_object_id(void *objspace, VALUE obj, VALUE (*get_heap_object_id)(void *,
+ static VALUE
+ nonspecial_obj_id(void *_objspace, VALUE obj)
+ {
+-#if SIZEOF_LONG == SIZEOF_VOIDP
++#if defined(__CHERI_PURE_CAPABILITY__)
++    return LL2NUM((SIGNED_VALUE)(obj) / 2);
++#elif SIZEOF_LONG == SIZEOF_VOIDP
+     return (VALUE)((SIGNED_VALUE)(obj)|FIXNUM_FLAG);
+ #elif SIZEOF_LONG_LONG == SIZEOF_VOIDP
+     return LL2NUM((SIGNED_VALUE)(obj) / 2);
+@@ -2205,6 +2216,20 @@ ruby_stack_check(void)
+ 
+ /* ==================== Marking ==================== */
+ 
++/* AP53/CHERI: `check_obj` marks a CONSERVATIVE candidate (gc_mark_maybe) — a
++ * raw word scanned from the machine stack/registers. On CHERI a live heap
++ * reference is always a valid *tagged* capability; an untagged word whose
++ * address merely lands inside a heap page is not a real reference, and
++ * dereferencing it in rb_gc_impl_garbage_object_p (BUILTIN_TYPE) or the
++ * mark_func would be a CHERITAG fault. The normal-GC path routes such
++ * candidates through rb_gc_impl_mark_maybe -> cheri_rederive_obj; the
++ * traverse path (ObjectSpace.reachable_objects_from_root) has no such
++ * re-derivation, so reject untagged conservative candidates here. */
++#ifdef __CHERI_PURE_CAPABILITY__
++# define RBIMPL_GC_CONSERVATIVE_TAGGED(obj) (__builtin_cheri_tag_get((const void *)(obj)))
++#else
++# define RBIMPL_GC_CONSERVATIVE_TAGGED(obj) 1
++#endif
+ #define RB_GC_MARK_OR_TRAVERSE(func, obj_or_ptr, obj, check_obj) do { \
+     if (!RB_SPECIAL_CONST_P(obj)) { \
+         rb_vm_t *vm = GET_VM(); \
+@@ -2214,6 +2239,7 @@ ruby_stack_check(void)
+             (func)(objspace, (obj_or_ptr)); \
+         } \
+         else if (check_obj ? \
++                RBIMPL_GC_CONSERVATIVE_TAGGED(obj) && \
+                 rb_gc_impl_pointer_to_heap_p(objspace, (const void *)obj) && \
+                     !rb_gc_impl_garbage_object_p(objspace, obj) : \
+                 true) { \
+diff --git a/gc/default/default.c b/gc/default/default.c
+index 584473763c..5e46bdd366 100644
+--- a/gc/default/default.c
++++ b/gc/default/default.c
+@@ -37,6 +37,17 @@
+ #include "debug_counter.h"
+ #include "internal/sanitizers.h"
+ 
++#ifdef __CHERI_PURE_CAPABILITY__
++#include <cheriintrin.h>
++#endif
++
++#ifdef __CHERI_PURE_CAPABILITY__
++/* CHERI purecap: malloc returns capabilities bounded to the requested size.
++ * malloc_usable_size() needs to read the chunk header before the pointer,
++ * which is outside those bounds, causing CHERIBNDERR.  Use the hint-based
++ * fallback instead. */
++# undef HAVE_MALLOC_USABLE_SIZE
++#endif
+ /* MALLOC_HEADERS_BEGIN */
+ #ifndef HAVE_MALLOC_USABLE_SIZE
+ # ifdef _WIN32
+@@ -368,7 +379,13 @@ struct RMoved {
+ 
+ #define RMOVED(obj) ((struct RMoved *)(obj))
+ 
++#ifdef __CHERI_PURE_CAPABILITY__
++/* CHERI AP32: bits_t is a GC mark bitmap word, NOT a capability.
++ * Must be a plain 64-bit integer so bitwise ops (shift, mask, popcount) work. */
++typedef uint64_t bits_t;
++#else
+ typedef uintptr_t bits_t;
++#endif
+ enum {
+     BITS_SIZE = sizeof(bits_t),
+     BITS_BITLENGTH = ( BITS_SIZE * CHAR_BIT )
+@@ -672,6 +689,20 @@ static const bool HEAP_PAGE_ALLOC_USE_MMAP = false;
+  */
+ static const bool HEAP_PAGE_ALLOC_USE_MMAP = false;
+ 
++#elif defined(__CHERI_PURE_CAPABILITY__)
++/* AP58: CHERI purecap MUST use mmap for heap pages, NOT posix_memalign.
++ * On Morello/PCuABI Linux, mprotect(2) only succeeds on a capability that
++ * is backed by its own mmap reservation; a posix_memalign page (a sub-
++ * allocation carved out of malloc's arena) returns EINVAL from mprotect
++ * regardless of how perfectly page-based and page-bounded its capability
++ * is (empirically verified).  The compaction read barrier toggles
++ * PROT_NONE/PROT_READ on heap pages, so heap pages must be mmap-backed.
++ * The historical AP53 concern (mmap+trim leaves an over-wide capability)
++ * is handled in heap_page_body_allocate() below by narrowing the returned
++ * capability to exactly HEAP_PAGE_SIZE with __builtin_cheri_bounds_set,
++ * giving both a reservation mprotect accepts AND exact page bounds. */
++static const bool HEAP_PAGE_ALLOC_USE_MMAP = true;
++
+ #elif HAVE_CONST_PAGE_SIZE
+ /* If we have the PAGE_SIZE and it is a constant, then we can directly use it. */
+ static const bool HEAP_PAGE_ALLOC_USE_MMAP = (PAGE_SIZE <= HEAP_PAGE_SIZE);
+@@ -725,6 +756,14 @@ struct heap_page {
+ 
+     struct heap_page *free_next;
+     struct heap_page_body *body;
++#ifdef __CHERI_PURE_CAPABILITY__
++    /* AP58: full mmap reservation capability backing `body`.  On Morello/PCuABI
++     * a reservation is immutable: mprotect/munmap require a capability spanning
++     * the WHOLE original reservation, so we keep it here to free the page.
++     * `body` is a page-aligned, page-length sub-capability of this reservation. */
++    void *mmap_reservation;
++    size_t mmap_reservation_size;
++#endif
+     uintptr_t start;
+     struct free_slot *freelist;
+     struct ccan_list_node page_node;
+@@ -783,11 +822,43 @@ heap_page_in_global_empty_pages_pool(rb_objspace_t *objspace, struct heap_page *
+     }
+ }
+ 
++#ifdef __CHERI_PURE_CAPABILITY__
++/* AP53 SLOT-BOUNDS DISCIPLINE: heap objects (VALUE) carry SLOT-bounded
++ * capabilities in mutator use (minted at the allocation choke point), so
++ * __builtin_align_down(obj, HEAP_PAGE_ALIGN) would move the address below the
++ * object's own bounds base and strip the tag.  Capabilities are monotonic — a
++ * slot cap can never be widened back to the page — so the page-body capability
++ * must be sourced *transiently* from the page directory (heap_pages.sorted[]),
++ * where page->body carries the full-page bounds returned by posix_memalign.
++ *
++ * This macro is the single, centralized transient page-wide derivation point:
++ * every GET_HEAP_PAGE / GET_HEAP_*_BITS / bitmap macro flows through it, so
++ * they all remain correct for slot-bounded objects with no per-site change.
++ * Bit indexing (NUM_IN_PAGE/BITMAP_INDEX) uses only the object's ADDRESS, which
++ * a slot cap carries correctly.  Cost is one directory lookup per page access;
++ * for pre-registration callers (page setup) and non-heap pointers the directory
++ * misses and we fall back to the classic capability-preserving align-down. */
++PUREFUNC(static inline struct heap_page *heap_page_for_ptr(rb_objspace_t *objspace, uintptr_t ptr);)
++static inline struct heap_page_body *
++cheri_page_body_for(const void *x)
++{
++    struct heap_page *page = heap_page_for_ptr((rb_objspace_t *)rb_gc_get_objspace(), (uintptr_t)x);
++    if (page != NULL && page->body != NULL) return page->body;
++    return (struct heap_page_body *)__builtin_align_down((void *)(x), HEAP_PAGE_ALIGN);
++}
++#define GET_PAGE_BODY(x)   cheri_page_body_for((const void *)(x))
++#else
+ #define GET_PAGE_BODY(x)   ((struct heap_page_body *)((bits_t)(x) & ~(HEAP_PAGE_ALIGN_MASK)))
++#endif
+ #define GET_PAGE_HEADER(x) (&GET_PAGE_BODY(x)->header)
+ #define GET_HEAP_PAGE(x)   (GET_PAGE_HEADER(x)->page)
+ 
++#ifdef __CHERI_PURE_CAPABILITY__
++/* CHERI: extract address for integer arithmetic only (not pointer derivation). */
++#define NUM_IN_PAGE(p)   (((__cheri_addr unsigned long)(p) & HEAP_PAGE_ALIGN_MASK) / BASE_SLOT_SIZE)
++#else
+ #define NUM_IN_PAGE(p)   (((bits_t)(p) & HEAP_PAGE_ALIGN_MASK) / BASE_SLOT_SIZE)
++#endif
+ #define BITMAP_INDEX(p)  (NUM_IN_PAGE(p) / BITS_BITLENGTH )
+ #define BITMAP_OFFSET(p) (NUM_IN_PAGE(p) & (BITS_BITLENGTH-1))
+ #define BITMAP_BIT(p)    ((bits_t)1 << BITMAP_OFFSET(p))
+@@ -965,7 +1036,12 @@ total_final_slots_count(rb_objspace_t *objspace)
+ #define GC_INCREMENTAL_SWEEP_POOL_SLOT_COUNT 1024
+ #define is_lazy_sweeping(objspace)           (GC_ENABLE_LAZY_SWEEP && has_sweeping_pages(objspace))
+ 
+-#if SIZEOF_LONG == SIZEOF_VOIDP
++#if defined(__CHERI_PURE_CAPABILITY__)
++/* CHERI: SIZEOF_VOIDP==16, neither SIZEOF_LONG nor SIZEOF_LONG_LONG matches.
++ * Object IDs fit in long long; use the LONG_LONG path logic. */
++# define obj_id_to_ref(objid) (FIXNUM_P(objid) ? \
++   ((objid) ^ FIXNUM_FLAG) : (NUM2PTR(objid) << 1))
++#elif SIZEOF_LONG == SIZEOF_VOIDP
+ # define obj_id_to_ref(objid) ((objid) ^ FIXNUM_FLAG) /* unset FIXNUM_FLAG */
+ #elif SIZEOF_LONG_LONG == SIZEOF_VOIDP
+ # define obj_id_to_ref(objid) (FIXNUM_P(objid) ? \
+@@ -1743,16 +1819,30 @@ gc_aligned_free(void *ptr, size_t size)
+ }
+ 
+ static void
+-heap_page_body_free(struct heap_page_body *page_body)
++heap_page_body_free(struct heap_page_body *page_body
++#ifdef __CHERI_PURE_CAPABILITY__
++                    , void *mmap_reservation, size_t mmap_reservation_size
++#endif
++                    )
+ {
+     GC_ASSERT((uintptr_t)page_body % HEAP_PAGE_ALIGN == 0);
+ 
+     if (HEAP_PAGE_ALLOC_USE_MMAP) {
+ #ifdef HAVE_MMAP
+         GC_ASSERT(HEAP_PAGE_SIZE % sysconf(_SC_PAGE_SIZE) == 0);
++#ifdef __CHERI_PURE_CAPABILITY__
++        /* AP58: unmap the WHOLE reservation with the full-reservation
++         * capability.  A PCuABI reservation is immutable, so munmap of a
++         * page-length sub-capability of it fails with ERESERVATION; only a
++         * capability spanning the entire reservation can free it. */
++        if (munmap(mmap_reservation, mmap_reservation_size)) {
++            rb_bug("heap_page_body_free: munmap failed");
++        }
++#else
+         if (munmap(page_body, HEAP_PAGE_SIZE)) {
+             rb_bug("heap_page_body_free: munmap failed");
+         }
++#endif
+ #endif
+     }
+     else {
+@@ -1764,7 +1854,11 @@ static void
+ heap_page_free(rb_objspace_t *objspace, struct heap_page *page)
+ {
+     objspace->heap_pages.freed_pages++;
++#ifdef __CHERI_PURE_CAPABILITY__
++    heap_page_body_free(page->body, page->mmap_reservation, page->mmap_reservation_size);
++#else
+     heap_page_body_free(page->body);
++#endif
+     free(page);
+ }
+ 
+@@ -1854,7 +1948,13 @@ gc_aligned_malloc(size_t alignment, size_t size)
+ }
+ 
+ static struct heap_page_body *
+-heap_page_body_allocate(void)
++heap_page_body_allocate(
++#ifdef __CHERI_PURE_CAPABILITY__
++                        void **reservation_out, size_t *reservation_size_out
++#else
++                        void
++#endif
++                        )
+ {
+     struct heap_page_body *page_body;
+ 
+@@ -1879,6 +1979,34 @@ heap_page_body_allocate(void)
+         errno = 0;
+ #endif
+ 
++#ifdef __CHERI_PURE_CAPABILITY__
++        /* AP58: DO NOT trim the mmap slack.  On Morello/PCuABI a reservation is
++         * created by mmap and is immutable: a later munmap/mprotect must be
++         * given a capability that spans the WHOLE reservation, so head/tail
++         * trimming would make the page impossible to protect (Process.warmup /
++         * compaction read barrier) or free (ERESERVATION).  We keep the entire
++         * (ALIGN + SIZE) reservation mapped and hand out a page-aligned,
++         * page-length sub-capability as the body.  The untrimmed slack is never
++         * touched, so it costs address space but no resident memory.
++         *
++         * `reservation_out` receives the full-reservation capability (used to
++         * munmap the page); `page_body` is bounded to exactly one heap page so
++         * the slot-bounds regime (GET_PAGE_BODY / cheri_rederive_obj) keeps
++         * page-covering — but not over-wide — bounds.  mprotect accepts the
++         * sub-capability because it is derived from the reservation. */
++        char *aligned = ptr + (ptrdiff_t)(HEAP_PAGE_ALIGN -
++            (__builtin_cheri_address_get(ptr) & (HEAP_PAGE_ALIGN - 1)));
++        if ((__builtin_cheri_address_get(ptr) & (HEAP_PAGE_ALIGN - 1)) == 0) {
++            aligned = ptr; /* already aligned: no shift needed */
++        }
++        GC_ASSERT((__builtin_cheri_address_get(aligned) & (HEAP_PAGE_ALIGN - 1)) == 0);
++        GC_ASSERT(aligned >= ptr);
++        GC_ASSERT(aligned + HEAP_PAGE_SIZE <= ptr + mmap_size);
++
++        *reservation_out = ptr;
++        *reservation_size_out = mmap_size;
++        page_body = (struct heap_page_body *)__builtin_cheri_bounds_set(aligned, HEAP_PAGE_SIZE);
++#else
+         char *aligned = ptr + HEAP_PAGE_ALIGN;
+         aligned -= ((VALUE)aligned & (HEAP_PAGE_ALIGN - 1));
+         GC_ASSERT(aligned > ptr);
+@@ -1901,10 +2029,15 @@ heap_page_body_allocate(void)
+         }
+ 
+         page_body = (struct heap_page_body *)aligned;
++#endif
+ #endif
+     }
+     else {
+         page_body = gc_aligned_malloc(HEAP_PAGE_ALIGN, HEAP_PAGE_SIZE);
++#ifdef __CHERI_PURE_CAPABILITY__
++        *reservation_out = page_body;
++        *reservation_size_out = HEAP_PAGE_SIZE;
++#endif
+     }
+ 
+     GC_ASSERT((uintptr_t)page_body % HEAP_PAGE_ALIGN == 0);
+@@ -1929,14 +2062,24 @@ heap_page_resurrect(rb_objspace_t *objspace)
+ static struct heap_page *
+ heap_page_allocate(rb_objspace_t *objspace)
+ {
++#ifdef __CHERI_PURE_CAPABILITY__
++    void *mmap_reservation = NULL;
++    size_t mmap_reservation_size = 0;
++    struct heap_page_body *page_body = heap_page_body_allocate(&mmap_reservation, &mmap_reservation_size);
++#else
+     struct heap_page_body *page_body = heap_page_body_allocate();
++#endif
+     if (page_body == 0) {
+         rb_memerror();
+     }
+ 
+     struct heap_page *page = calloc1(sizeof(struct heap_page));
+     if (page == 0) {
++#ifdef __CHERI_PURE_CAPABILITY__
++        heap_page_body_free(page_body, mmap_reservation, mmap_reservation_size);
++#else
+         heap_page_body_free(page_body);
++#endif
+         rb_memerror();
+     }
+ 
+@@ -1968,6 +2111,14 @@ heap_page_allocate(rb_objspace_t *objspace)
+ 
+     page->body = page_body;
+     page_body->header.page = page;
++#ifdef __CHERI_PURE_CAPABILITY__
++    /* AP58: retain the full mmap reservation capability so the page can later be
++     * mprotect'd (warmup/compaction read barrier) and munmap'd. */
++    page->mmap_reservation = mmap_reservation;
++    page->mmap_reservation_size = mmap_reservation_size;
++    /* AP53: Verify page->body has bounds covering the full heap page. */
++    GC_ASSERT(cheri_length_get((void *)page->body) >= HEAP_PAGE_SIZE);
++#endif
+ 
+     objspace->heap_pages.allocated_pages++;
+ 
+@@ -2297,6 +2448,17 @@ ractor_cache_allocate_slot(rb_objspace_t *objspace, rb_ractor_newobj_cache_t *ca
+         GC_ASSERT(rb_gc_impl_obj_slot_size(obj) == heap_slot_size(heap_idx));
+         // zero clear
+         MEMZERO((char *)obj, char, heap_slot_size(heap_idx));
++#endif
++#ifdef __CHERI_PURE_CAPABILITY__
++        /* AP53 SLOT-BOUNDS DISCIPLINE: this is the single mutator handout for
++         * every newobj path (fast 2460/2469 + slow via newobj_alloc).  Narrow
++         * the object capability to its size-pool slot so any wrong-size write
++         * TRAPS (CHERIBNDERR) at its store site instead of silently corrupting
++         * a neighbor slot.  Use the FULL slot_size (heaps[heap_idx].slot_size,
++         * which includes RVALUE_OVERHEAD) so embedded RString/RArray content and
++         * GET_RVALUE_OVERHEAD at the slot tail stay in-bounds.  The internal
++         * freelist (built page-wide at heap_add_page) is left untouched. */
++        obj = (VALUE)__builtin_cheri_bounds_set((void *)obj, heaps[heap_idx].slot_size);
+ #endif
+         return obj;
+     }
+@@ -2580,6 +2742,55 @@ heap_page_for_ptr(rb_objspace_t *objspace, uintptr_t ptr)
+     }
+ }
+ 
++#ifdef __CHERI_PURE_CAPABILITY__
++/* AP53 SLOT-BOUNDS DISCIPLINE helpers.
++ *
++ * Objects are minted SLOT-bounded at the allocation choke point.  Page-scope
++ * access (bitmaps, page header, page-body memory) is derived transiently from
++ * the page directory — centrally in GET_PAGE_BODY (see above), so mark/sweep
++ * code needs no per-site change.
++ *
++ * cheri_obj_to_page()   — address-directory lookup, returns the (bounded)
++ *                         struct heap_page metadata; no page-wide obj cap needed.
++ * cheri_rederive_obj()  — canonicalizes obj to a SLOT-bounded capability
++ *                         (address preserved, bounds narrowed to its size-pool
++ *                         slot).  Used at reference write-back sites so a
++ *                         page-wide cap is never leaked back into a mutator slot
++ *                         or the mark stack.
++ * cheri_page_body()     — explicit transient PAGE-WIDE body capability for the
++ *                         rare sites that dereference page-body memory directly.
++ */
++static inline struct heap_page *
++cheri_obj_to_page(rb_objspace_t *objspace, VALUE obj)
++{
++    return heap_page_for_ptr(objspace, (uintptr_t)obj);
++}
++
++static inline VALUE
++cheri_rederive_obj(rb_objspace_t *objspace, VALUE obj)
++{
++    if (RB_SPECIAL_CONST_P(obj)) return obj;
++    struct heap_page *page = cheri_obj_to_page(objspace, obj);
++    if (page == NULL || page->body == NULL) return obj;
++    size_t slot_size = page->slot_size;
++    if (slot_size == 0) return obj; /* empty/tomb page */
++    ptraddr_t addr = cheri_address_get((void *)obj);
++    ptraddr_t page_start = (ptraddr_t)page->start;
++    ptraddr_t slot_base = page_start + ((addr - page_start) / slot_size) * slot_size;
++    void *cap = cheri_address_set((void *)page->body, slot_base);
++    cap = __builtin_cheri_bounds_set(cap, slot_size);
++    return (VALUE)cheri_address_set(cap, addr);
++}
++
++static inline struct heap_page_body *
++cheri_page_body(rb_objspace_t *objspace, VALUE obj)
++{
++    struct heap_page *page = cheri_obj_to_page(objspace, obj);
++    if (page == NULL) return NULL;
++    return page->body; /* full-page bounds (mmap reservation, narrowed to HEAP_PAGE_SIZE) */
++}
++#endif
++
+ PUREFUNC(static inline bool is_pointer_to_heap(rb_objspace_t *objspace, const void *ptr);)
+ static inline bool
+ is_pointer_to_heap(rb_objspace_t *objspace, const void *ptr)
+@@ -2624,6 +2835,9 @@ void
+ rb_gc_impl_make_zombie(void *objspace_ptr, VALUE obj, void (*dfree)(void *), void *data)
+ {
+     rb_objspace_t *objspace = objspace_ptr;
++#ifdef __CHERI_PURE_CAPABILITY__
++    obj = cheri_rederive_obj(objspace, obj);
++#endif
+ 
+     struct RZombie *zombie = RZOMBIE(obj);
+     zombie->basic.flags = T_ZOMBIE | (zombie->basic.flags & ZOMBIE_OBJ_KEPT_FLAGS);
+@@ -2813,6 +3027,9 @@ rb_gc_impl_define_finalizer(void *objspace_ptr, VALUE obj, VALUE block)
+     rb_objspace_t *objspace = objspace_ptr;
+     VALUE table;
+     st_data_t data;
++#ifdef __CHERI_PURE_CAPABILITY__
++    obj = cheri_rederive_obj(objspace, obj);
++#endif
+ 
+     GC_ASSERT(!OBJ_FROZEN(obj));
+ 
+@@ -2849,6 +3066,9 @@ void
+ rb_gc_impl_undefine_finalizer(void *objspace_ptr, VALUE obj)
+ {
+     rb_objspace_t *objspace = objspace_ptr;
++#ifdef __CHERI_PURE_CAPABILITY__
++    obj = cheri_rederive_obj(objspace, obj);
++#endif
+ 
+     GC_ASSERT(!OBJ_FROZEN(obj));
+ 
+@@ -4379,6 +4599,9 @@ rgengc_check_relation(rb_objspace_t *objspace, VALUE obj)
+ static inline int
+ gc_mark_set(rb_objspace_t *objspace, VALUE obj)
+ {
++#ifdef __CHERI_PURE_CAPABILITY__
++    obj = cheri_rederive_obj(objspace, obj);
++#endif
+     if (RVALUE_MARKED(objspace, obj)) return 0;
+     MARK_IN_BITMAP(GET_HEAP_MARK_BITS(obj), obj);
+     return 1;
+@@ -4387,6 +4610,9 @@ gc_mark_set(rb_objspace_t *objspace, VALUE obj)
+ static void
+ gc_aging(rb_objspace_t *objspace, VALUE obj)
+ {
++#ifdef __CHERI_PURE_CAPABILITY__
++    obj = cheri_rederive_obj(objspace, obj);
++#endif
+     /* Disable aging if Major GC's are disabled. This will prevent longish lived
+      * objects filling up the heap at the expense of marking many more objects.
+      *
+@@ -4420,6 +4646,9 @@ gc_aging(rb_objspace_t *objspace, VALUE obj)
+ static void
+ gc_grey(rb_objspace_t *objspace, VALUE obj)
+ {
++#ifdef __CHERI_PURE_CAPABILITY__
++    obj = cheri_rederive_obj(objspace, obj);
++#endif
+ #if RGENGC_CHECK_MODE
+     if (RVALUE_MARKED(objspace, obj) == FALSE) rb_bug("gc_grey: %s is not marked.", rb_obj_info(obj));
+     if (RVALUE_MARKING(objspace, obj) == TRUE) rb_bug("gc_grey: %s is marking/remembered.", rb_obj_info(obj));
+@@ -4436,6 +4665,9 @@ static void
+ gc_mark(rb_objspace_t *objspace, VALUE obj)
+ {
+     GC_ASSERT(during_gc);
++#ifdef __CHERI_PURE_CAPABILITY__
++    obj = cheri_rederive_obj(objspace, obj);
++#endif
+ 
+     rgengc_check_relation(objspace, obj);
+     if (!gc_mark_set(objspace, obj)) return; /* already marked */
+@@ -4464,6 +4696,9 @@ static inline void
+ gc_pin(rb_objspace_t *objspace, VALUE obj)
+ {
+     GC_ASSERT(!SPECIAL_CONST_P(obj));
++#ifdef __CHERI_PURE_CAPABILITY__
++    obj = cheri_rederive_obj(objspace, obj);
++#endif
+     if (RB_UNLIKELY(objspace->flags.during_compacting)) {
+         if (RB_LIKELY(during_gc)) {
+             if (!RVALUE_PINNED(objspace, obj)) {
+@@ -4486,6 +4721,9 @@ void
+ rb_gc_impl_mark_and_move(void *objspace_ptr, VALUE *ptr)
+ {
+     rb_objspace_t *objspace = objspace_ptr;
++#ifdef __CHERI_PURE_CAPABILITY__
++    *ptr = cheri_rederive_obj(objspace, *ptr);
++#endif
+ 
+     if (RB_UNLIKELY(objspace->flags.during_reference_updating)) {
+         GC_ASSERT(objspace->flags.during_compacting);
+@@ -4502,6 +4740,9 @@ void
+ rb_gc_impl_mark(void *objspace_ptr, VALUE obj)
+ {
+     rb_objspace_t *objspace = objspace_ptr;
++#ifdef __CHERI_PURE_CAPABILITY__
++    obj = cheri_rederive_obj(objspace, obj);
++#endif
+ 
+     gc_mark(objspace, obj);
+ }
+@@ -4510,6 +4751,9 @@ void
+ rb_gc_impl_mark_and_pin(void *objspace_ptr, VALUE obj)
+ {
+     rb_objspace_t *objspace = objspace_ptr;
++#ifdef __CHERI_PURE_CAPABILITY__
++    obj = cheri_rederive_obj(objspace, obj);
++#endif
+ 
+     gc_mark_and_pin(objspace, obj);
+ }
+@@ -4521,6 +4765,9 @@ rb_gc_impl_mark_maybe(void *objspace_ptr, VALUE obj)
+ 
+     (void)VALGRIND_MAKE_MEM_DEFINED(&obj, sizeof(obj));
+ 
++#ifdef __CHERI_PURE_CAPABILITY__
++    obj = cheri_rederive_obj(objspace, obj);
++#endif
+     if (is_pointer_to_heap(objspace, (void *)obj)) {
+         asan_unpoisoning_object(obj) {
+             /* Garbage can live on the stack, so do not mark or pin */
+@@ -4544,6 +4791,9 @@ rb_gc_impl_mark_weak(void *objspace_ptr, VALUE *ptr)
+     GC_ASSERT(objspace->rgengc.parent_object == 0 || FL_TEST(objspace->rgengc.parent_object, FL_WB_PROTECTED));
+ 
+     VALUE obj = *ptr;
++#ifdef __CHERI_PURE_CAPABILITY__
++    obj = cheri_rederive_obj(objspace, obj);
++#endif
+ 
+     if (RB_UNLIKELY(RB_TYPE_P(obj, T_NONE))) {
+         rb_obj_info_dump(obj);
+@@ -4636,6 +4886,9 @@ gc_mark_set_parent(rb_objspace_t *objspace, VALUE obj)
+ static void
+ gc_mark_children(rb_objspace_t *objspace, VALUE obj)
+ {
++#ifdef __CHERI_PURE_CAPABILITY__
++    obj = cheri_rederive_obj(objspace, obj);
++#endif
+     gc_mark_set_parent(objspace, obj);
+     rb_gc_mark_children(objspace, obj);
+ }
+@@ -5900,6 +6153,9 @@ rgengc_remembersetbits_set(rb_objspace_t *objspace, VALUE obj)
+ static int
+ rgengc_remember(rb_objspace_t *objspace, VALUE obj)
+ {
++#ifdef __CHERI_PURE_CAPABILITY__
++    obj = cheri_rederive_obj(objspace, obj);
++#endif
+     gc_report(6, objspace, "rgengc_remember: %s %s\n", rb_obj_info(obj),
+               RVALUE_REMEMBERED(objspace, obj) ? "was already remembered" : "is remembered now");
+ 
+@@ -6045,6 +6301,10 @@ gc_writebarrier_generational(VALUE a, VALUE b, rb_objspace_t *objspace)
+ static void
+ gc_mark_from(rb_objspace_t *objspace, VALUE obj, VALUE parent)
+ {
++#ifdef __CHERI_PURE_CAPABILITY__
++    obj = cheri_rederive_obj(objspace, obj);
++    parent = cheri_rederive_obj(objspace, parent);
++#endif
+     gc_mark_set_parent(objspace, parent);
+     rgengc_check_relation(objspace, obj);
+     if (gc_mark_set(objspace, obj) == FALSE) return;
+@@ -6080,6 +6340,10 @@ void
+ rb_gc_impl_writebarrier(void *objspace_ptr, VALUE a, VALUE b)
+ {
+     rb_objspace_t *objspace = objspace_ptr;
++#ifdef __CHERI_PURE_CAPABILITY__
++    a = cheri_rederive_obj(objspace, a);
++    b = cheri_rederive_obj(objspace, b);
++#endif
+ 
+     if (RGENGC_CHECK_MODE) {
+         if (SPECIAL_CONST_P(a)) rb_bug("rb_gc_writebarrier: a is special const: %"PRIxVALUE, a);
+@@ -6125,6 +6389,9 @@ void
+ rb_gc_impl_writebarrier_unprotect(void *objspace_ptr, VALUE obj)
+ {
+     rb_objspace_t *objspace = objspace_ptr;
++#ifdef __CHERI_PURE_CAPABILITY__
++    obj = cheri_rederive_obj(objspace, obj);
++#endif
+ 
+     if (RVALUE_WB_UNPROTECTED(objspace, obj)) {
+         return;
+@@ -6163,6 +6430,10 @@ void
+ rb_gc_impl_copy_attributes(void *objspace_ptr, VALUE dest, VALUE obj)
+ {
+     rb_objspace_t *objspace = objspace_ptr;
++#ifdef __CHERI_PURE_CAPABILITY__
++    dest = cheri_rederive_obj(objspace, dest);
++    obj = cheri_rederive_obj(objspace, obj);
++#endif
+ 
+     if (RVALUE_WB_UNPROTECTED(objspace, obj)) {
+         rb_gc_impl_writebarrier_unprotect(objspace, dest);
+@@ -6180,6 +6451,9 @@ void
+ rb_gc_impl_writebarrier_remember(void *objspace_ptr, VALUE obj)
+ {
+     rb_objspace_t *objspace = objspace_ptr;
++#ifdef __CHERI_PURE_CAPABILITY__
++    obj = cheri_rederive_obj(objspace, obj);
++#endif
+ 
+     gc_report(1, objspace, "rb_gc_writebarrier_remember: %s\n", rb_obj_info(obj));
+ 
+@@ -6910,6 +7184,10 @@ void rb_mv_generic_ivar(VALUE src, VALUE dst);
+ static VALUE
+ gc_move(rb_objspace_t *objspace, VALUE src, VALUE dest, size_t src_slot_size, size_t slot_size)
+ {
++#ifdef __CHERI_PURE_CAPABILITY__
++    src = cheri_rederive_obj(objspace, src);
++    dest = cheri_rederive_obj(objspace, dest);
++#endif
+     int marked;
+     int wb_unprotected;
+     int uncollectible;
+diff --git a/hash.c b/hash.c
+index 39085ab1a4..41d02ddfb8 100644
+--- a/hash.c
++++ b/hash.c
+@@ -318,7 +318,9 @@ objid_hash(VALUE obj)
+     if (!FIXNUM_P(object_id))
+         object_id = rb_big_hash(object_id);
+ 
+-#if SIZEOF_LONG == SIZEOF_VOIDP
++#if defined(__CHERI_PURE_CAPABILITY__)
++    return (st_index_t)st_index_hash((st_index_t)NUM2LL(object_id));
++#elif SIZEOF_LONG == SIZEOF_VOIDP
+     return (st_index_t)st_index_hash((st_index_t)NUM2LONG(object_id));
+ #elif SIZEOF_LONG_LONG == SIZEOF_VOIDP
+     return (st_index_t)st_index_hash((st_index_t)NUM2LL(object_id));
+@@ -1483,7 +1485,8 @@ hash_alloc_flags(VALUE klass, VALUE flags, VALUE ifnone, bool st)
+     const VALUE wb = (RGENGC_WB_PROTECTED_HASH ? FL_WB_PROTECTED : 0);
+     const size_t size = sizeof(struct RHash) + (st ? sizeof(st_table) : sizeof(ar_table));
+ 
+-    NEWOBJ_OF(hash, struct RHash, klass, T_HASH | wb | flags, size, 0);
++    /* AP50: wb, flags are capability-typed VALUEs; OR the flag word on uint64_t. */
++    NEWOBJ_OF(hash, struct RHash, klass, (VALUE)((uint64_t)T_HASH | (uint64_t)wb | (uint64_t)flags), size, 0);
+ 
+     RHASH_SET_IFNONE((VALUE)hash, ifnone);
+ 
+@@ -7488,7 +7491,7 @@ Init_Hash(void)
+      */
+     rb_define_global_const("ENV", envtbl);
+ 
+-    HASH_ASSERT(sizeof(ar_hint_t) * RHASH_AR_TABLE_MAX_SIZE == sizeof(VALUE));
++    HASH_ASSERT(sizeof(ar_hint_t) * RHASH_AR_TABLE_MAX_SIZE == sizeof(((ar_table *)0)->ar_hint.word));
+ }
+ 
+ #include "hash.rbinc"
+diff --git a/imemo.c b/imemo.c
+index 254f3d177b..63455c7c46 100644
+--- a/imemo.c
++++ b/imemo.c
+@@ -69,7 +69,17 @@ rb_alloc_tmp_buffer_with_count(volatile VALUE *store, size_t size, size_t cnt)
+      * get rid of potential memory leak */
+     tmpbuf = rb_imemo_tmpbuf_new();
+     *store = (VALUE)tmpbuf;
+-    ptr = ruby_xmalloc(size);
++    /* The GC conservatively scans this buffer as `cnt` VALUEs, i.e. over the
++     * byte range [ptr, ptr + cnt * sizeof(VALUE)) (see the imemo_tmpbuf case in
++     * rb_imemo_mark_and_move -> rb_gc_mark_locations -> each_location).  Callers
++     * derive cnt = ceil(size / sizeof(VALUE)), so cnt * sizeof(VALUE) can exceed
++     * `size` by up to sizeof(VALUE)-1 bytes.  On a tight-bounds allocator (CHERI
++     * purecap: malloc returns byte-precise capabilities) that trailing scan
++     * would read past the buffer's capability bounds -> CHERIBNDERR when GC marks
++     * a live tmpbuf mid-operation (e.g. a GC triggered inside a bignum multiply).
++     * Allocate enough to cover the whole scanned range. */
++    size_t scan_size = cnt * sizeof(VALUE);
++    ptr = ruby_xmalloc(size < scan_size ? scan_size : size);
+     tmpbuf->ptr = ptr;
+     tmpbuf->cnt = cnt;
+ 
+diff --git a/include/ruby/atomic.h b/include/ruby/atomic.h
+index 18072f4810..8122062086 100644
+--- a/include/ruby/atomic.h
++++ b/include/ruby/atomic.h
+@@ -747,6 +747,10 @@ rbimpl_atomic_ptr_exchange(void *volatile *ptr, const void *val)
+ #elif defined(__sun) && defined(HAVE_ATOMIC_H)
+     return atomic_swap_ptr(ptr, RBIMPL_CAST((void *)val));
+ 
++#elif defined(__CHERI_PURE_CAPABILITY__) && defined(HAVE_GCC_ATOMIC_BUILTINS)
++    /* CHERI: sizeof(void*)==16 != sizeof(size_t)==8. Use __atomic builtins directly. */
++    return __atomic_exchange_n(ptr, val, __ATOMIC_SEQ_CST);
++
+ #else
+     RBIMPL_STATIC_ASSERT(sizeof_voidp, sizeof *ptr == sizeof(size_t));
+ 
+@@ -764,12 +768,17 @@ RBIMPL_ATTR_NONNULL((1))
+ static inline VALUE
+ rbimpl_atomic_value_exchange(volatile VALUE *ptr, VALUE val)
+ {
++#if defined(__CHERI_PURE_CAPABILITY__) && defined(HAVE_GCC_ATOMIC_BUILTINS)
++    /* CHERI: sizeof(VALUE)==16 != sizeof(size_t)==8. Use __atomic builtins directly. */
++    return __atomic_exchange_n(ptr, val, __ATOMIC_SEQ_CST);
++#else
+     RBIMPL_STATIC_ASSERT(sizeof_value, sizeof *ptr == sizeof(size_t));
+ 
+     const size_t sval = RBIMPL_CAST((size_t)val);
+     volatile size_t *const sptr = RBIMPL_CAST((volatile size_t *)ptr);
+     const size_t sret = rbimpl_atomic_size_exchange(sptr, sval);
+     return RBIMPL_CAST((VALUE)sret);
++#endif
+ }
+ 
+ RBIMPL_ATTR_ARTIFICIAL()
+@@ -901,6 +910,11 @@ rbimpl_atomic_ptr_cas(void **ptr, const void *oldval, const void *newval)
+     return atomic_cas_ptr(ptr, pold, pnew);
+ 
+ 
++#elif defined(__CHERI_PURE_CAPABILITY__) && defined(HAVE_GCC_ATOMIC_BUILTINS)
++    /* CHERI: sizeof(void*)==16 != sizeof(size_t)==8. Use __atomic builtins directly. */
++    __atomic_compare_exchange_n(ptr, &oldval, newval, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
++    return oldval;
++
+ #else
+     RBIMPL_STATIC_ASSERT(sizeof_voidp, sizeof *ptr == sizeof(size_t));
+ 
+@@ -935,6 +949,11 @@ RBIMPL_ATTR_NONNULL((1))
+ static inline VALUE
+ rbimpl_atomic_value_cas(volatile VALUE *ptr, VALUE oldval, VALUE newval)
+ {
++#if defined(__CHERI_PURE_CAPABILITY__) && defined(HAVE_GCC_ATOMIC_BUILTINS)
++    /* CHERI: sizeof(VALUE)==16 != sizeof(size_t)==8. Use __atomic builtins directly. */
++    __atomic_compare_exchange_n(ptr, &oldval, newval, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
++    return oldval;
++#else
+     RBIMPL_STATIC_ASSERT(sizeof_value, sizeof *ptr == sizeof(size_t));
+ 
+     const size_t snew = RBIMPL_CAST((size_t)newval);
+@@ -942,6 +961,7 @@ rbimpl_atomic_value_cas(volatile VALUE *ptr, VALUE oldval, VALUE newval)
+     volatile size_t *const sptr = RBIMPL_CAST((volatile size_t *)ptr);
+     const size_t sret = rbimpl_atomic_size_cas(sptr, sold, snew);
+     return RBIMPL_CAST((VALUE)sret);
++#endif
+ }
+ /** @endcond */
+ #endif /* RUBY_ATOMIC_H */
+diff --git a/include/ruby/internal/arithmetic/long.h b/include/ruby/internal/arithmetic/long.h
+index 6c00dbceb7..5923add92c 100644
+--- a/include/ruby/internal/arithmetic/long.h
++++ b/include/ruby/internal/arithmetic/long.h
+@@ -112,6 +112,15 @@ RB_INT2FIX(long i)
+ {
+     RBIMPL_ASSERT_OR_ASSUME(RB_FIXABLE(i));
+ 
++#if defined(__CHERI_PURE_CAPABILITY__)
++    /* CHERI: construct a tagged fixnum VALUE by setting the address component.
++     * The address encodes the integer value: addr = (i << 1) | FIXNUM_FLAG. */
++    const unsigned long j = RBIMPL_CAST((unsigned long)i);
++    const unsigned long k = (j << 1) + RUBY_FIXNUM_FLAG;
++    VALUE n = (VALUE)__builtin_cheri_address_set((void *)0, (unsigned long long)k);
++    RBIMPL_ASSERT_OR_ASSUME(RB_FIXNUM_P(n));
++    return n;
++#else
+     /* :NOTE: VALUE can be wider than long.  As j being unsigned, 2j+1 is fully
+      * defined. Also it can be compiled into a single LEA instruction. */
+     const unsigned long j = RBIMPL_CAST((unsigned long)i);
+@@ -122,6 +131,7 @@ RB_INT2FIX(long i)
+ 
+     RBIMPL_ASSERT_OR_ASSUME(RB_FIXNUM_P(n));
+     return n;
++#endif
+ }
+ 
+ /**
+@@ -163,6 +173,13 @@ rbimpl_fix2long_by_idiv(VALUE x)
+ {
+     RBIMPL_ASSERT_OR_ASSUME(RB_FIXNUM_P(x));
+ 
++#if defined(__CHERI_PURE_CAPABILITY__)
++    /* CHERI: extract address, do integer arithmetic */
++    long long addr = (long long)__builtin_cheri_address_get((void *)x);
++    long w = (long)((addr - RUBY_FIXNUM_FLAG) / 2);
++    RBIMPL_ASSERT_OR_ASSUME(RB_FIXABLE(w));
++    return w;
++#else
+     /* :NOTE: VALUE  can be wider  than long.  (x-1)/2 never  overflows because
+      * RB_FIXNUM_P(x)  holds.   Also it  has  no  portability issue  like  y>>1
+      * below. */
+@@ -172,6 +189,7 @@ rbimpl_fix2long_by_idiv(VALUE x)
+ 
+     RBIMPL_ASSERT_OR_ASSUME(RB_FIXABLE(w));
+     return w;
++#endif
+ }
+ 
+ RBIMPL_ATTR_CONST_UNLESS_DEBUG()
+@@ -191,6 +209,13 @@ rbimpl_fix2long_by_shift(VALUE x)
+ {
+     RBIMPL_ASSERT_OR_ASSUME(RB_FIXNUM_P(x));
+ 
++#if defined(__CHERI_PURE_CAPABILITY__)
++    /* CHERI: extract address, do arithmetic shift */
++    long long addr = (long long)__builtin_cheri_address_get((void *)x);
++    long w = (long)(addr >> 1);
++    RBIMPL_ASSERT_OR_ASSUME(RB_FIXABLE(w));
++    return w;
++#else
+     /* :NOTE: VALUE can be wider than long.  If right shift is arithmetic, this
+      * is noticeably faster than above. */
+     const SIGNED_VALUE y = RBIMPL_CAST((SIGNED_VALUE)x);
+@@ -199,6 +224,7 @@ rbimpl_fix2long_by_shift(VALUE x)
+ 
+     RBIMPL_ASSERT_OR_ASSUME(RB_FIXABLE(w));
+     return w;
++#endif
+ }
+ 
+ RBIMPL_ATTR_CONST()
+@@ -339,6 +365,11 @@ rb_ulong2num_inline(unsigned long v)
+ #if RBIMPL_HAS_ATTR_CONSTEXPR_CXX14
+ # /* C++ can write constexpr as enum values. */
+ 
++#elif defined(__CHERI_PURE_CAPABILITY__)
++/* CHERI: always use the function form to avoid capability bit-shift */
++# undef INT2FIX
++# define INT2FIX(i) RB_INT2FIX(i)
++
+ #elif ! defined(HAVE_BUILTIN___BUILTIN_CHOOSE_EXPR_CONSTANT_P)
+ # undef INT2FIX
+ # define INT2FIX(i) (RBIMPL_CAST((VALUE)(i)) << 1 | RUBY_FIXNUM_FLAG)
+diff --git a/include/ruby/internal/attr/packed_struct.h b/include/ruby/internal/attr/packed_struct.h
+index 0678b9acc8..a8f022d46f 100644
+--- a/include/ruby/internal/attr/packed_struct.h
++++ b/include/ruby/internal/attr/packed_struct.h
+@@ -32,7 +32,13 @@
+ # define RBIMPL_ATTR_PACKED_STRUCT_END() /* void */
+ #endif
+ 
+-#if UNALIGNED_WORD_ACCESS
++#if defined(__CHERI_PURE_CAPABILITY__)
++/* CHERI purecap: capabilities require 16-byte alignment; packing structs
++ * containing capability-bearing members would cause underaligned loads
++ * (tag loss at runtime). Disable the "unaligned" packed attribute. */
++# define RBIMPL_ATTR_PACKED_STRUCT_UNALIGNED_BEGIN() /* void */
++# define RBIMPL_ATTR_PACKED_STRUCT_UNALIGNED_END() /* void */
++#elif UNALIGNED_WORD_ACCESS
+ # define RBIMPL_ATTR_PACKED_STRUCT_UNALIGNED_BEGIN() RBIMPL_ATTR_PACKED_STRUCT_BEGIN()
+ # define RBIMPL_ATTR_PACKED_STRUCT_UNALIGNED_END() RBIMPL_ATTR_PACKED_STRUCT_END()
+ #else
+diff --git a/include/ruby/internal/config.h b/include/ruby/internal/config.h
+index da070f0979..6112029a82 100644
+--- a/include/ruby/internal/config.h
++++ b/include/ruby/internal/config.h
+@@ -115,7 +115,7 @@
+ # define UNALIGNED_WORD_ACCESS 1
+ #elif defined(__POWERPC__) // __POWERPC__ is defined for ppc and ppc64 on Darwin
+ # define UNALIGNED_WORD_ACCESS 1
+-#elif defined(__aarch64__)
++#elif defined(__aarch64__) && !defined(__CHERI_PURE_CAPABILITY__)
+ # define UNALIGNED_WORD_ACCESS 1
+ #elif defined(__mc68020__)
+ # define UNALIGNED_WORD_ACCESS 1
+diff --git a/include/ruby/internal/fl_type.h b/include/ruby/internal/fl_type.h
+index f80f65ef8f..c967812504 100644
+--- a/include/ruby/internal/fl_type.h
++++ b/include/ruby/internal/fl_type.h
+@@ -55,39 +55,48 @@
+ #endif
+ /** @endcond */
+ 
+-#define FL_SINGLETON    RBIMPL_CAST((VALUE)RUBY_FL_SINGLETON)            /**< @old{RUBY_FL_SINGLETON} */
+-#define FL_WB_PROTECTED RBIMPL_CAST((VALUE)RUBY_FL_WB_PROTECTED)         /**< @old{RUBY_FL_WB_PROTECTED} */
+-#define FL_PROMOTED     RBIMPL_CAST((VALUE)RUBY_FL_PROMOTED)             /**< @old{RUBY_FL_PROMOTED} */
+-#define FL_FINALIZE     RBIMPL_CAST((VALUE)RUBY_FL_FINALIZE)             /**< @old{RUBY_FL_FINALIZE} */
+-#define FL_TAINT        RBIMPL_CAST((VALUE)RUBY_FL_TAINT)                /**< @old{RUBY_FL_TAINT} */
+-#define FL_SHAREABLE    RBIMPL_CAST((VALUE)RUBY_FL_SHAREABLE)            /**< @old{RUBY_FL_SHAREABLE} */
+-#define FL_UNTRUSTED    RBIMPL_CAST((VALUE)RUBY_FL_UNTRUSTED)            /**< @old{RUBY_FL_UNTRUSTED} */
+-#define FL_SEEN_OBJ_ID  RBIMPL_CAST((VALUE)RUBY_FL_SEEN_OBJ_ID)          /**< @old{RUBY_FL_SEEN_OBJ_ID} */
+-#define FL_EXIVAR       RBIMPL_CAST((VALUE)RUBY_FL_EXIVAR)               /**< @old{RUBY_FL_EXIVAR} */
+-#define FL_FREEZE       RBIMPL_CAST((VALUE)RUBY_FL_FREEZE)               /**< @old{RUBY_FL_FREEZE} */
+-
+-#define FL_USHIFT       RBIMPL_CAST((VALUE)RUBY_FL_USHIFT)               /**< @old{RUBY_FL_USHIFT} */
+-
+-#define FL_USER0        RBIMPL_CAST((VALUE)RUBY_FL_USER0)                /**< @old{RUBY_FL_USER0} */
+-#define FL_USER1        RBIMPL_CAST((VALUE)RUBY_FL_USER1)                /**< @old{RUBY_FL_USER1} */
+-#define FL_USER2        RBIMPL_CAST((VALUE)RUBY_FL_USER2)                /**< @old{RUBY_FL_USER2} */
+-#define FL_USER3        RBIMPL_CAST((VALUE)RUBY_FL_USER3)                /**< @old{RUBY_FL_USER3} */
+-#define FL_USER4        RBIMPL_CAST((VALUE)RUBY_FL_USER4)                /**< @old{RUBY_FL_USER4} */
+-#define FL_USER5        RBIMPL_CAST((VALUE)RUBY_FL_USER5)                /**< @old{RUBY_FL_USER5} */
+-#define FL_USER6        RBIMPL_CAST((VALUE)RUBY_FL_USER6)                /**< @old{RUBY_FL_USER6} */
+-#define FL_USER7        RBIMPL_CAST((VALUE)RUBY_FL_USER7)                /**< @old{RUBY_FL_USER7} */
+-#define FL_USER8        RBIMPL_CAST((VALUE)RUBY_FL_USER8)                /**< @old{RUBY_FL_USER8} */
+-#define FL_USER9        RBIMPL_CAST((VALUE)RUBY_FL_USER9)                /**< @old{RUBY_FL_USER9} */
+-#define FL_USER10       RBIMPL_CAST((VALUE)RUBY_FL_USER10)               /**< @old{RUBY_FL_USER10} */
+-#define FL_USER11       RBIMPL_CAST((VALUE)RUBY_FL_USER11)               /**< @old{RUBY_FL_USER11} */
+-#define FL_USER12       RBIMPL_CAST((VALUE)RUBY_FL_USER12)               /**< @old{RUBY_FL_USER12} */
+-#define FL_USER13       RBIMPL_CAST((VALUE)RUBY_FL_USER13)               /**< @old{RUBY_FL_USER13} */
+-#define FL_USER14       RBIMPL_CAST((VALUE)RUBY_FL_USER14)               /**< @old{RUBY_FL_USER14} */
+-#define FL_USER15       RBIMPL_CAST((VALUE)RUBY_FL_USER15)               /**< @old{RUBY_FL_USER15} */
+-#define FL_USER16       RBIMPL_CAST((VALUE)RUBY_FL_USER16)               /**< @old{RUBY_FL_USER16} */
+-#define FL_USER17       RBIMPL_CAST((VALUE)RUBY_FL_USER17)               /**< @old{RUBY_FL_USER17} */
+-#define FL_USER18       RBIMPL_CAST((VALUE)RUBY_FL_USER18)               /**< @old{RUBY_FL_USER18} */
+-#define FL_USER19       RBIMPL_CAST((VALUE)(unsigned int)RUBY_FL_USER19) /**< @old{RUBY_FL_USER19} */
++/* Under CHERI purecap, flag constants are bitmasks — they never carry
++ * capability provenance.  Cast to ptraddr_t instead of VALUE to avoid
++ * -Wcheri-provenance warnings when ORing multiple flags together. */
++#if defined(__CHERI_PURE_CAPABILITY__)
++#  define RBIMPL_FL_CONST(e)  RBIMPL_CAST((ptraddr_t)(e))
++#else
++#  define RBIMPL_FL_CONST(e)  RBIMPL_CAST((VALUE)(e))
++#endif
++
++#define FL_SINGLETON    RBIMPL_FL_CONST(RUBY_FL_SINGLETON)            /**< @old{RUBY_FL_SINGLETON} */
++#define FL_WB_PROTECTED RBIMPL_FL_CONST(RUBY_FL_WB_PROTECTED)         /**< @old{RUBY_FL_WB_PROTECTED} */
++#define FL_PROMOTED     RBIMPL_FL_CONST(RUBY_FL_PROMOTED)             /**< @old{RUBY_FL_PROMOTED} */
++#define FL_FINALIZE     RBIMPL_FL_CONST(RUBY_FL_FINALIZE)             /**< @old{RUBY_FL_FINALIZE} */
++#define FL_TAINT        RBIMPL_FL_CONST(RUBY_FL_TAINT)                /**< @old{RUBY_FL_TAINT} */
++#define FL_SHAREABLE    RBIMPL_FL_CONST(RUBY_FL_SHAREABLE)            /**< @old{RUBY_FL_SHAREABLE} */
++#define FL_UNTRUSTED    RBIMPL_FL_CONST(RUBY_FL_UNTRUSTED)            /**< @old{RUBY_FL_UNTRUSTED} */
++#define FL_SEEN_OBJ_ID  RBIMPL_FL_CONST(RUBY_FL_SEEN_OBJ_ID)          /**< @old{RUBY_FL_SEEN_OBJ_ID} */
++#define FL_EXIVAR       RBIMPL_FL_CONST(RUBY_FL_EXIVAR)               /**< @old{RUBY_FL_EXIVAR} */
++#define FL_FREEZE       RBIMPL_FL_CONST(RUBY_FL_FREEZE)               /**< @old{RUBY_FL_FREEZE} */
++
++#define FL_USHIFT       RBIMPL_FL_CONST(RUBY_FL_USHIFT)               /**< @old{RUBY_FL_USHIFT} */
++
++#define FL_USER0        RBIMPL_FL_CONST(RUBY_FL_USER0)                /**< @old{RUBY_FL_USER0} */
++#define FL_USER1        RBIMPL_FL_CONST(RUBY_FL_USER1)                /**< @old{RUBY_FL_USER1} */
++#define FL_USER2        RBIMPL_FL_CONST(RUBY_FL_USER2)                /**< @old{RUBY_FL_USER2} */
++#define FL_USER3        RBIMPL_FL_CONST(RUBY_FL_USER3)                /**< @old{RUBY_FL_USER3} */
++#define FL_USER4        RBIMPL_FL_CONST(RUBY_FL_USER4)                /**< @old{RUBY_FL_USER4} */
++#define FL_USER5        RBIMPL_FL_CONST(RUBY_FL_USER5)                /**< @old{RUBY_FL_USER5} */
++#define FL_USER6        RBIMPL_FL_CONST(RUBY_FL_USER6)                /**< @old{RUBY_FL_USER6} */
++#define FL_USER7        RBIMPL_FL_CONST(RUBY_FL_USER7)                /**< @old{RUBY_FL_USER7} */
++#define FL_USER8        RBIMPL_FL_CONST(RUBY_FL_USER8)                /**< @old{RUBY_FL_USER8} */
++#define FL_USER9        RBIMPL_FL_CONST(RUBY_FL_USER9)                /**< @old{RUBY_FL_USER9} */
++#define FL_USER10       RBIMPL_FL_CONST(RUBY_FL_USER10)               /**< @old{RUBY_FL_USER10} */
++#define FL_USER11       RBIMPL_FL_CONST(RUBY_FL_USER11)               /**< @old{RUBY_FL_USER11} */
++#define FL_USER12       RBIMPL_FL_CONST(RUBY_FL_USER12)               /**< @old{RUBY_FL_USER12} */
++#define FL_USER13       RBIMPL_FL_CONST(RUBY_FL_USER13)               /**< @old{RUBY_FL_USER13} */
++#define FL_USER14       RBIMPL_FL_CONST(RUBY_FL_USER14)               /**< @old{RUBY_FL_USER14} */
++#define FL_USER15       RBIMPL_FL_CONST(RUBY_FL_USER15)               /**< @old{RUBY_FL_USER15} */
++#define FL_USER16       RBIMPL_FL_CONST(RUBY_FL_USER16)               /**< @old{RUBY_FL_USER16} */
++#define FL_USER17       RBIMPL_FL_CONST(RUBY_FL_USER17)               /**< @old{RUBY_FL_USER17} */
++#define FL_USER18       RBIMPL_FL_CONST(RUBY_FL_USER18)               /**< @old{RUBY_FL_USER18} */
++#define FL_USER19       RBIMPL_FL_CONST((unsigned int)RUBY_FL_USER19) /**< @old{RUBY_FL_USER19} */
+ 
+ #define ELTS_SHARED          RUBY_ELTS_SHARED     /**< @old{RUBY_ELTS_SHARED} */
+ #define RB_OBJ_FREEZE        rb_obj_freeze_inline /**< @alias{rb_obj_freeze_inline} */
+@@ -469,7 +478,7 @@ static inline VALUE
+ RB_FL_TEST_RAW(VALUE obj, VALUE flags)
+ {
+     RBIMPL_ASSERT_OR_ASSUME(RB_FL_ABLE(obj));
+-    return RBASIC(obj)->flags & flags;
++    return (VALUE)RB_FL_BITS_AND(RBASIC(obj)->flags, flags);
+ }
+ 
+ RBIMPL_ATTR_PURE_UNLESS_DEBUG()
+@@ -590,7 +599,7 @@ RBIMPL_ATTR_ARTIFICIAL()
+ static inline void
+ rbimpl_fl_set_raw_raw(struct RBasic *obj, VALUE flags)
+ {
+-    obj->flags |= flags;
++    RB_FL_BITS_SET(obj->flags, flags);
+ }
+ 
+ RBIMPL_ATTR_ARTIFICIAL()
+@@ -650,7 +659,7 @@ RBIMPL_ATTR_ARTIFICIAL()
+ static inline void
+ rbimpl_fl_unset_raw_raw(struct RBasic *obj, VALUE flags)
+ {
+-    obj->flags &= ~flags;
++    RB_FL_BITS_UNSET(obj->flags, flags);
+ }
+ 
+ RBIMPL_ATTR_ARTIFICIAL()
+@@ -705,7 +714,7 @@ RBIMPL_ATTR_ARTIFICIAL()
+ static inline void
+ rbimpl_fl_reverse_raw_raw(struct RBasic *obj, VALUE flags)
+ {
+-    obj->flags ^= flags;
++    RB_FL_BITS_FLIP(obj->flags, flags);
+ }
+ 
+ RBIMPL_ATTR_ARTIFICIAL()
+diff --git a/include/ruby/internal/memory.h b/include/ruby/internal/memory.h
+index cd099f85db..596bd95d59 100644
+--- a/include/ruby/internal/memory.h
++++ b/include/ruby/internal/memory.h
+@@ -756,6 +756,15 @@ static inline void *
+ ruby_nonempty_memcpy(void *dest, const void *src, size_t n)
+ {
+     if (n) {
++        /* AP49/AP36: Do NOT assert capability (16-byte) alignment here.
++         * Many callers copy sub-capability-aligned integer buffers — e.g. the
++         * GC's bits_t (uint64_t) page bitmaps in gc_setup_mark_bits(), which
++         * live at 8-byte-aligned offsets inside struct heap_page.  Telling the
++         * compiler dest/src are _Alignof(void*)==16 aligned makes it emit
++         * 16-byte capability loads/stores, which fault with SIGBUS/BUS_ADRALN
++         * on those 8-aligned buffers.  Plain memcpy already preserves tags for
++         * capability-aligned data on purecap and handles unaligned data
++         * correctly, so no alignment assumption is safe or needed. */
+         return memcpy(dest, src, n);
+     }
+     else {
+diff --git a/include/ruby/internal/special_consts.h b/include/ruby/internal/special_consts.h
+index 1e2636da48..9ceeb05f14 100644
+--- a/include/ruby/internal/special_consts.h
++++ b/include/ruby/internal/special_consts.h
+@@ -41,6 +41,8 @@
+  */
+ #if defined(USE_FLONUM)
+ # /* Take that. */
++#elif defined(__CHERI_PURE_CAPABILITY__)
++# define USE_FLONUM 0
+ #elif SIZEOF_VALUE >= SIZEOF_DOUBLE
+ # define USE_FLONUM 1
+ #else
+@@ -137,6 +139,11 @@ RBIMPL_ATTR_ARTIFICIAL()
+ static inline bool
+ RB_TEST(VALUE obj)
+ {
++#if defined(__CHERI_PURE_CAPABILITY__)
++    /* CHERI: extract address for bitwise test to avoid capability arithmetic */
++    unsigned long long addr = __builtin_cheri_address_get((void *)obj);
++    return addr & ~((unsigned long long)RUBY_Qnil);
++#else
+     /*
+      * if USE_FLONUM
+      *  Qfalse:  ....0000 0000
+@@ -157,6 +164,7 @@ RB_TEST(VALUE obj)
+      *  RTEST(v) can be 0 if and only if (v == Qfalse || v == Qnil).
+      */
+     return obj & RBIMPL_CAST((VALUE)~RUBY_Qnil);
++#endif
+ }
+ 
+ RBIMPL_ATTR_CONST()
+@@ -205,6 +213,13 @@ RBIMPL_ATTR_ARTIFICIAL()
+ static inline bool
+ RB_NIL_OR_UNDEF_P(VALUE obj)
+ {
++#if defined(__CHERI_PURE_CAPABILITY__)
++    /* CHERI: extract address for bitwise comparison */
++    unsigned long long addr = __builtin_cheri_address_get((void *)obj);
++    unsigned long long mask = ~((unsigned long long)(RUBY_Qundef ^ RUBY_Qnil));
++    unsigned long long common_bits = (unsigned long long)RUBY_Qundef & (unsigned long long)RUBY_Qnil;
++    return (addr & mask) == common_bits;
++#else
+     /*
+      * if USE_FLONUM
+      *  Qundef:       ....0010 0100
+@@ -229,6 +244,7 @@ RB_NIL_OR_UNDEF_P(VALUE obj)
+     const VALUE mask = RBIMPL_CAST((VALUE)~(RUBY_Qundef ^ RUBY_Qnil));
+     const VALUE common_bits = RUBY_Qundef & RUBY_Qnil;
+     return (obj & mask) == common_bits;
++#endif
+ }
+ 
+ RBIMPL_ATTR_CONST()
+@@ -246,7 +262,11 @@ RBIMPL_ATTR_ARTIFICIAL()
+ static inline bool
+ RB_FIXNUM_P(VALUE obj)
+ {
++#if defined(__CHERI_PURE_CAPABILITY__)
++    return __builtin_cheri_address_get((void *)obj) & RUBY_FIXNUM_FLAG;
++#else
+     return obj & RUBY_FIXNUM_FLAG;
++#endif
+ }
+ 
+ RBIMPL_ATTR_CONST()
+@@ -266,9 +286,15 @@ RBIMPL_ATTR_ARTIFICIAL()
+ static inline bool
+ RB_STATIC_SYM_P(VALUE obj)
+ {
++#if defined(__CHERI_PURE_CAPABILITY__)
++    unsigned long long addr = __builtin_cheri_address_get((void *)obj);
++    unsigned long long mask = (1ULL << RUBY_SPECIAL_SHIFT) - 1;
++    return (addr & mask) == RUBY_SYMBOL_FLAG;
++#else
+     RBIMPL_ATTR_CONSTEXPR(CXX14)
+     const VALUE mask = ~(RBIMPL_VALUE_FULL << RUBY_SPECIAL_SHIFT);
+     return (obj & mask) == RUBY_SYMBOL_FLAG;
++#endif
+ }
+ 
+ RBIMPL_ATTR_CONST()
+@@ -288,7 +314,11 @@ static inline bool
+ RB_FLONUM_P(VALUE obj)
+ {
+ #if USE_FLONUM
++# if defined(__CHERI_PURE_CAPABILITY__)
++    return (__builtin_cheri_address_get((void *)obj) & RUBY_FLONUM_MASK) == RUBY_FLONUM_FLAG;
++# else
+     return (obj & RUBY_FLONUM_MASK) == RUBY_FLONUM_FLAG;
++# endif
+ #else
+     return false;
+ #endif
+@@ -310,7 +340,11 @@ RBIMPL_ATTR_ARTIFICIAL()
+ static inline bool
+ RB_IMMEDIATE_P(VALUE obj)
+ {
++#if defined(__CHERI_PURE_CAPABILITY__)
++    return __builtin_cheri_address_get((void *)obj) & RUBY_IMMEDIATE_MASK;
++#else
+     return obj & RUBY_IMMEDIATE_MASK;
++#endif
+ }
+ 
+ RBIMPL_ATTR_CONST()
+@@ -346,7 +380,11 @@ RBIMPL_ATTR_CONSTEXPR(CXX11)
+ static inline VALUE
+ rb_special_const_p(VALUE obj)
+ {
++#if defined(__CHERI_PURE_CAPABILITY__)
++    return RB_SPECIAL_CONST_P(obj) ? RUBY_Qtrue : RUBY_Qfalse;
++#else
+     return (unsigned int)RB_SPECIAL_CONST_P(obj) * RUBY_Qtrue;
++#endif
+ }
+ 
+ /**
+diff --git a/include/ruby/internal/value.h b/include/ruby/internal/value.h
+index 805cd83513..3af8f75951 100644
+--- a/include/ruby/internal/value.h
++++ b/include/ruby/internal/value.h
+@@ -120,6 +120,19 @@ typedef unsigned LONG_LONG ID;
+ # define RBIMPL_VALUE_ONE  1ULL
+ # define RBIMPL_VALUE_FULL ULLONG_MAX
+ 
++#elif defined(__CHERI_PURE_CAPABILITY__)
++/* CHERI purecap: sizeof(void*)==16 but sizeof(long)==8, sizeof(long long)==8.
++ * VALUE must be a capability-width type so it can carry tagged heap pointers.
++ * unsigned __intcap is 16 bytes (128-bit capability) on Morello. */
++typedef unsigned __intcap VALUE;
++typedef unsigned __intcap ID;
++# define SIGNED_VALUE __intcap
++# define SIZEOF_VALUE SIZEOF_VOIDP
++# define PRI_VALUE_PREFIX "l"
++# define RBIMPL_VALUE_NULL ((VALUE)0)
++# define RBIMPL_VALUE_ONE  ((VALUE)1)
++# define RBIMPL_VALUE_FULL ((VALUE)~(VALUE)0)
++
+ #else
+ # error ---->> ruby requires sizeof(void*) == sizeof(long) or sizeof(LONG_LONG) to be compiled. <<----
+ #endif
+@@ -130,4 +143,43 @@ RBIMPL_STATIC_ASSERT(sizeof_long, SIZEOF_LONG == sizeof(long));
+ RBIMPL_STATIC_ASSERT(sizeof_long_long, SIZEOF_LONG_LONG == sizeof(LONG_LONG));
+ RBIMPL_STATIC_ASSERT(sizeof_voidp, SIZEOF_VOIDP == sizeof(void *));
+ /** @endcond */
++
++/*
++ * CHERI provenance-safe bitwise operations on VALUE.
++ * VALUE is unsigned __intcap on CHERI purecap — bitwise ops between two
++ * capability-typed operands produce -Wcheri-provenance warnings because
++ * the compiler cannot determine which operand provides provenance.
++ * These macros cast operands to ptraddr_t (a plain 64-bit integer) so
++ * bitwise flag manipulation is provenance-free.
++ */
++#if defined(__CHERI_PURE_CAPABILITY__)
++#  include <stdint.h>
++   /* Extract the raw address from a VALUE for bitwise operations */
++#  define RB_VALUE_ADDR(v)      ((ptraddr_t)(v))
++   /* Bitwise AND / OR / XOR that return ptraddr_t (no provenance) */
++#  define RB_FL_BITS_AND(a, b)  (RB_VALUE_ADDR(a) & RB_VALUE_ADDR(b))
++#  define RB_FL_BITS_OR(a, b)   (RB_VALUE_ADDR(a) | RB_VALUE_ADDR(b))
++#  define RB_FL_BITS_XOR(a, b)  (RB_VALUE_ADDR(a) ^ RB_VALUE_ADDR(b))
++#  define RB_FL_BITS_NOT(a)     (~RB_VALUE_ADDR(a))
++   /* Set/clear bits in a VALUE lvalue.  Result is still VALUE (preserves
++    * provenance of the destination). */
++#  define RB_FL_BITS_SET(dst, bits)    ((dst) = (VALUE)(__builtin_cheri_address_set((void *)(dst), RB_VALUE_ADDR(dst) | RB_VALUE_ADDR(bits))))
++#  define RB_FL_BITS_UNSET(dst, bits)  ((dst) = (VALUE)(__builtin_cheri_address_set((void *)(dst), RB_VALUE_ADDR(dst) & ~RB_VALUE_ADDR(bits))))
++#  define RB_FL_BITS_FLIP(dst, bits)   ((dst) = (VALUE)(__builtin_cheri_address_set((void *)(dst), RB_VALUE_ADDR(dst) ^ RB_VALUE_ADDR(bits))))
++   /* Replace selected bits: dst = (dst & ~mask) | (src & mask) */
++#  define RB_FL_BITS_COPY(dst, src, mask) \
++       ((dst) = (VALUE)(__builtin_cheri_address_set((void *)(dst), \
++           (RB_VALUE_ADDR(dst) & ~RB_VALUE_ADDR(mask)) | (RB_VALUE_ADDR(src) & RB_VALUE_ADDR(mask)))))
++#else
++#  define RB_VALUE_ADDR(v)      ((uintptr_t)(v))
++#  define RB_FL_BITS_AND(a, b)  ((a) & (b))
++#  define RB_FL_BITS_OR(a, b)   ((a) | (b))
++#  define RB_FL_BITS_XOR(a, b)  ((a) ^ (b))
++#  define RB_FL_BITS_NOT(a)     (~(a))
++#  define RB_FL_BITS_SET(dst, bits)    ((dst) |= (bits))
++#  define RB_FL_BITS_UNSET(dst, bits)  ((dst) &= ~(bits))
++#  define RB_FL_BITS_FLIP(dst, bits)   ((dst) ^= (bits))
++#  define RB_FL_BITS_COPY(dst, src, mask) \
++       ((dst) = ((dst) & ~(mask)) | ((src) & (mask)))
++#endif
+ #endif /* RBIMPL_VALUE_H */
+diff --git a/include/ruby/st.h b/include/ruby/st.h
+index f35ab43603..5e54c29b75 100644
+--- a/include/ruby/st.h
++++ b/include/ruby/st.h
+@@ -22,6 +22,8 @@ RUBY_SYMBOL_EXPORT_BEGIN
+ typedef unsigned long st_data_t;
+ #elif SIZEOF_LONG_LONG == SIZEOF_VOIDP
+ typedef unsigned LONG_LONG st_data_t;
++#elif defined(__CHERI_PURE_CAPABILITY__)
++typedef unsigned __intcap st_data_t;
+ #else
+ # error ---->> st.c requires sizeof(void*) == sizeof(long) or sizeof(LONG_LONG) to be compiled. <<----
+ #endif
+@@ -47,7 +49,17 @@ typedef unsigned LONG_LONG st_data_t;
+ 
+ typedef struct st_table st_table;
+ 
++#if defined(__CHERI_PURE_CAPABILITY__)
++/* Under CHERI purecap, st_index_t is a hash value / table index — it never
++ * carries pointer provenance.  Using uint64_t avoids -Wcheri-provenance on
++ * the XOR/multiply/shift arithmetic in the hash-table implementation. */
++#include <stdint.h>
++typedef uint64_t st_index_t;
++#define SIZEOF_ST_INDEX_T 8
++#else
+ typedef st_data_t st_index_t;
++#define SIZEOF_ST_INDEX_T SIZEOF_VOIDP
++#endif
+ 
+ /* Maximal value of unsigned integer type st_index_t.  */
+ #define MAX_ST_INDEX_VAL (~(st_index_t) 0)
+@@ -55,8 +67,7 @@ typedef st_data_t st_index_t;
+ typedef int st_compare_func(st_data_t, st_data_t);
+ typedef st_index_t st_hash_func(st_data_t);
+ 
+-typedef char st_check_for_sizeof_st_index_t[SIZEOF_VOIDP == (int)sizeof(st_index_t) ? 1 : -1];
+-#define SIZEOF_ST_INDEX_T SIZEOF_VOIDP
++typedef char st_check_for_sizeof_st_index_t[SIZEOF_ST_INDEX_T == (int)sizeof(st_index_t) ? 1 : -1];
+ 
+ struct st_hash_type {
+     int (*compare)(st_data_t, st_data_t); /* st_compare_func* */
+diff --git a/internal/bits.h b/internal/bits.h
+index 2b5aecf112..d1e65d800d 100644
+--- a/internal/bits.h
++++ b/internal/bits.h
+@@ -106,7 +106,11 @@
+       ((b) > 0 ? (max) / (a) < (b) : (min) / (a) > (b)) : \
+       ((b) > 0 ? (min) / (a) < (b) : (max) / (a) > (b)))
+ 
+-#if __has_builtin(__builtin_mul_overflow_p)
++#if defined(__CHERI_PURE_CAPABILITY__)
++/* CHERI: avoid __builtin_mul_overflow_p on __intcap types (Morello clang-14 crash) */
++# define MUL_OVERFLOW_FIXNUM_P(a, b) \
++    MUL_OVERFLOW_SIGNED_INTEGER_P((long)(a), (long)(b), FIXNUM_MIN, FIXNUM_MAX)
++#elif __has_builtin(__builtin_mul_overflow_p)
+ /* __builtin_mul_overflow_p can take bitfield */
+ /* and GCC permits bitfields for integers other than int */
+ # define MUL_OVERFLOW_FIXNUM_P(a, b) \
+@@ -125,7 +129,12 @@
+ # define MUL_OVERFLOW_LONG_LONG_P(a, b) MUL_OVERFLOW_SIGNED_INTEGER_P(a, b, LLONG_MIN, LLONG_MAX)
+ #endif
+ 
+-#ifdef MUL_OVERFLOW_P
++#if defined(__CHERI_PURE_CAPABILITY__)
++/* CHERI: __builtin_mul_overflow on __intcap types crashes Morello clang-14
++ * backend (MULO node in DAGCombiner). Use the manual fallback. */
++# define MUL_OVERFLOW_LONG_P(a, b)      MUL_OVERFLOW_SIGNED_INTEGER_P((long)(a), (long)(b), LONG_MIN, LONG_MAX)
++# define MUL_OVERFLOW_INT_P(a, b)       MUL_OVERFLOW_SIGNED_INTEGER_P((int)(a), (int)(b), INT_MIN, INT_MAX)
++#elif defined(MUL_OVERFLOW_P)
+ # define MUL_OVERFLOW_LONG_P(a, b)      MUL_OVERFLOW_P(a, b)
+ # define MUL_OVERFLOW_INT_P(a, b)       MUL_OVERFLOW_P(a, b)
+ #else
+@@ -146,7 +155,11 @@
+ #define ADD_OVERFLOW_SIGNED_INTEGER_P(a, b, min, max) ( \
+     (a) > 0 ? (b) > (max) - (a) : (b) < (min) - (a))
+ 
+-#if __has_builtin(__builtin_add_overflow_p)
++#if defined(__CHERI_PURE_CAPABILITY__)
++/* CHERI: avoid __builtin_add_overflow_p on __intcap types (Morello clang-14 crash) */
++# define ADD_OVERFLOW_FIXNUM_P(a, b) \
++    ADD_OVERFLOW_SIGNED_INTEGER_P((long)(a), (long)(b), FIXNUM_MIN, FIXNUM_MAX)
++#elif __has_builtin(__builtin_add_overflow_p)
+ /* __builtin_add_overflow_p can take bitfield */
+ /* and GCC permits bitfields for integers other than int */
+ # define ADD_OVERFLOW_FIXNUM_P(a, b) \
+@@ -165,7 +178,11 @@
+ # define ADD_OVERFLOW_LONG_LONG_P(a, b) ADD_OVERFLOW_SIGNED_INTEGER_P(a, b, LLONG_MIN, LLONG_MAX)
+ #endif
+ 
+-#ifdef ADD_OVERFLOW_P
++#if defined(__CHERI_PURE_CAPABILITY__)
++/* CHERI: avoid __builtin_add_overflow on __intcap types (Morello clang-14 crash) */
++# define ADD_OVERFLOW_LONG_P(a, b)      ADD_OVERFLOW_SIGNED_INTEGER_P((long)(a), (long)(b), LONG_MIN, LONG_MAX)
++# define ADD_OVERFLOW_INT_P(a, b)       ADD_OVERFLOW_SIGNED_INTEGER_P((int)(a), (int)(b), INT_MIN, INT_MAX)
++#elif defined(ADD_OVERFLOW_P)
+ # define ADD_OVERFLOW_LONG_P(a, b)      ADD_OVERFLOW_P(a, b)
+ # define ADD_OVERFLOW_INT_P(a, b)       ADD_OVERFLOW_P(a, b)
+ #else
+@@ -186,7 +203,11 @@
+ #define SUB_OVERFLOW_SIGNED_INTEGER_P(a, b, min, max) ( \
+         (b) > 0 ? (a) < (min) + (b) : (a) > (max) + (b))
+ 
+-#if __has_builtin(__builtin_sub_overflow_p)
++#if defined(__CHERI_PURE_CAPABILITY__)
++/* CHERI: avoid __builtin_sub_overflow_p on __intcap types (Morello clang-14 crash) */
++# define SUB_OVERFLOW_FIXNUM_P(a, b) \
++    SUB_OVERFLOW_SIGNED_INTEGER_P((long)(a), (long)(b), FIXNUM_MIN, FIXNUM_MAX)
++#elif __has_builtin(__builtin_sub_overflow_p)
+ /* __builtin_sub_overflow_p can take bitfield */
+ /* and GCC permits bitfields for integers other than int */
+ # define SUB_OVERFLOW_FIXNUM_P(a, b) \
+@@ -205,7 +226,11 @@
+ # define SUB_OVERFLOW_LONG_LONG_P(a, b) SUB_OVERFLOW_SIGNED_INTEGER_P(a, b, LLONG_MIN, LLONG_MAX)
+ #endif
+ 
+-#ifdef SUB_OVERFLOW_P
++#if defined(__CHERI_PURE_CAPABILITY__)
++/* CHERI: avoid __builtin_sub_overflow on __intcap types (Morello clang-14 crash) */
++# define SUB_OVERFLOW_LONG_P(a, b)      SUB_OVERFLOW_SIGNED_INTEGER_P((long)(a), (long)(b), LONG_MIN, LONG_MAX)
++# define SUB_OVERFLOW_INT_P(a, b)       SUB_OVERFLOW_SIGNED_INTEGER_P((int)(a), (int)(b), INT_MIN, INT_MAX)
++#elif defined(SUB_OVERFLOW_P)
+ # define SUB_OVERFLOW_LONG_P(a, b)      SUB_OVERFLOW_P(a, b)
+ # define SUB_OVERFLOW_INT_P(a, b)       SUB_OVERFLOW_P(a, b)
+ #else
+@@ -450,6 +475,11 @@ nlz_long_long(unsigned long long x)
+ static inline unsigned int
+ nlz_intptr(uintptr_t x)
+ {
++#ifdef __CHERI_PURE_CAPABILITY__
++    /* CHERI purecap: uintptr_t is unsigned __intcap (128-bit capability).
++     * Cast to uint64_t extracts the 64-bit address for leading-zero count. */
++    return nlz_int64((uint64_t)x);
++#else
+     if (sizeof(uintptr_t) == sizeof(unsigned int)) {
+         return nlz_int((unsigned int)x);
+     }
+@@ -462,6 +492,7 @@ nlz_intptr(uintptr_t x)
+     else {
+         UNREACHABLE_RETURN(~0);
+     }
++#endif
+ }
+ 
+ static inline unsigned int
+@@ -521,6 +552,10 @@ rb_popcount64(uint64_t x)
+ static inline unsigned int
+ rb_popcount_intptr(uintptr_t x)
+ {
++#ifdef __CHERI_PURE_CAPABILITY__
++    /* CHERI purecap: uintptr_t is 128-bit; operate on the 64-bit address. */
++    return rb_popcount64((uint64_t)x);
++#else
+     if (sizeof(uintptr_t) * CHAR_BIT == 64) {
+         return rb_popcount64((uint64_t)x);
+     }
+@@ -530,6 +565,7 @@ rb_popcount_intptr(uintptr_t x)
+     else {
+         UNREACHABLE_RETURN(~0);
+     }
++#endif
+ }
+ 
+ static inline int
+@@ -588,6 +624,10 @@ ntz_int64(uint64_t x)
+ static inline int
+ ntz_intptr(uintptr_t x)
+ {
++#ifdef __CHERI_PURE_CAPABILITY__
++    /* CHERI purecap: uintptr_t is 128-bit; operate on the 64-bit address. */
++    return ntz_int64((uint64_t)x);
++#else
+     if (sizeof(uintptr_t) * CHAR_BIT == 64) {
+         return ntz_int64((uint64_t)x);
+     }
+@@ -597,6 +637,7 @@ ntz_intptr(uintptr_t x)
+     else {
+         UNREACHABLE_RETURN(~0);
+     }
++#endif
+ }
+ 
+ static inline VALUE
+@@ -617,10 +658,17 @@ RUBY_BIT_ROTL(VALUE v, int n)
+ #elif defined(_lrotl) && (SIZEOF_VALUE == SIZEOF_LONG)
+     return _lrotl(v, n);
+ 
++#else
++#if defined(__CHERI_PURE_CAPABILITY__)
++    /* AP50: binary op on two capability-typed operands -- cast through
++     * ptraddr_t to strip provenance before the bitwise OR. */
++    const int m = (sizeof(ptraddr_t) * CHAR_BIT) - 1;
++    return (VALUE)((ptraddr_t)(v << (n & m)) | (ptraddr_t)(v >> (-n & m)));
+ #else
+     const int m = (sizeof(VALUE) * CHAR_BIT) - 1;
+     return (v << (n & m)) | (v >> (-n & m));
+ #endif
++#endif
+ }
+ 
+ static inline VALUE
+@@ -641,10 +689,17 @@ RUBY_BIT_ROTR(VALUE v, int n)
+ #elif defined(_lrotr) && (SIZEOF_VALUE == SIZEOF_LONG)
+     return _lrotr(v, n);
+ 
++#else
++#if defined(__CHERI_PURE_CAPABILITY__)
++    /* AP50: binary op on two capability-typed operands -- cast through
++     * ptraddr_t to strip provenance before the bitwise OR. */
++    const int m = (sizeof(ptraddr_t) * CHAR_BIT) - 1;
++    return (VALUE)((ptraddr_t)(v << (-n & m)) | (ptraddr_t)(v >> (n & m)));
+ #else
+     const int m = (sizeof(VALUE) * CHAR_BIT) - 1;
+     return (v << (-n & m)) | (v >> (n & m));
+ #endif
++#endif
+ }
+ 
+ #endif /* INTERNAL_BITS_H */
+diff --git a/internal/gc.h b/internal/gc.h
+index 6c6ae4008f..342a2ebbc2 100644
+--- a/internal/gc.h
++++ b/internal/gc.h
+@@ -30,7 +30,9 @@
+ #define SET_MACHINE_STACK_END(p) __asm__ __volatile__ ("mr %0,1" : "=r" (*(p)))
+ #elif defined(__POWERPC__) && defined(__APPLE__) // Darwin ppc and ppc64
+ #define SET_MACHINE_STACK_END(p) __asm__ volatile("mr %0, r1" : "=r" (*(p)))
+-#elif defined(__aarch64__) && defined(__GNUC__)
++#elif defined(__CHERI_PURE_CAPABILITY__) && defined(__aarch64__) && defined(__GNUC__)
++#define SET_MACHINE_STACK_END(p) __asm__ __volatile__ ("mov\t%0, csp" : "=C" (*(p)))
++#elif defined(__aarch64__) && defined(__GNUC__) && !defined(__CHERI_PURE_CAPABILITY__)
+ #define SET_MACHINE_STACK_END(p) __asm__ __volatile__ ("mov\t%0, sp" : "=r" (*(p)))
+ #else
+ NOINLINE(void rb_gc_set_stack_end(VALUE **stack_end_p));
+diff --git a/internal/hash.h b/internal/hash.h
+index d66b5b2d04..cc8435a341 100644
+--- a/internal/hash.h
++++ b/internal/hash.h
+@@ -14,7 +14,21 @@
+ #include "ruby/ruby.h"          /* for struct RBasic */
+ #include "ruby/st.h"            /* for struct st_table */
+ 
++#ifdef __CHERI_PURE_CAPABILITY__
++/* AP32/AP55: The ar_table (small-hash) size and bound are stored in 4-bit flag
++ * fields (RHASH_AR_TABLE_SIZE_MASK / _BOUND_MASK, max value 15), and the design
++ * packs exactly RHASH_AR_TABLE_MAX_SIZE one-byte hints into a single fixed word
++ * (see the ar_hint union and the static assert in Init_Hash).  Upstream ties
++ * this to SIZEOF_VALUE, which is 8 on LP64 — but on CHERI purecap SIZEOF_VALUE
++ * is 16, which (a) overflows the 4-bit size/bound fields (a full table's
++ * size=16 wraps to 0) and (b) doubles the hint array.  Pin the count to 8 and
++ * keep the hint word a fixed 64-bit integer so both invariants hold. */
++# define RHASH_AR_TABLE_MAX_SIZE 8
++typedef uint64_t ar_hint_word_t;
++#else
+ #define RHASH_AR_TABLE_MAX_SIZE SIZEOF_VALUE
++typedef VALUE ar_hint_word_t;
++#endif
+ 
+ struct ar_table_struct;
+ typedef unsigned char ar_hint_t;
+@@ -44,7 +58,7 @@ typedef struct ar_table_pair_struct {
+ typedef struct ar_table_struct {
+     union {
+         ar_hint_t ary[RHASH_AR_TABLE_MAX_SIZE];
+-        VALUE word;
++        ar_hint_word_t word;
+     } ar_hint;
+     /* 64bit CPU: 8B * 2 * 8 = 128B */
+     ar_table_pair pairs[RHASH_AR_TABLE_MAX_SIZE];
+diff --git a/internal/imemo.h b/internal/imemo.h
+index cb0a528518..60fd567a4c 100644
+--- a/internal/imemo.h
++++ b/internal/imemo.h
+@@ -190,7 +190,7 @@ imemo_type_p(VALUE imemo, enum imemo_type imemo_type)
+         const VALUE mask = (IMEMO_MASK << FL_USHIFT) | RUBY_T_MASK;
+         const VALUE expected_type = (imemo_type << FL_USHIFT) | T_IMEMO;
+         /* fixed at runtime. */
+-        return expected_type == (RBASIC(imemo)->flags & mask);
++        return RB_VALUE_ADDR(expected_type) == RB_FL_BITS_AND(RBASIC(imemo)->flags, mask);
+     }
+     else {
+         return 0;
+diff --git a/internal/rational.h b/internal/rational.h
+index f11fab4583..90503a0374 100644
+--- a/internal/rational.h
++++ b/internal/rational.h
+@@ -31,7 +31,7 @@ VALUE rb_rational_div(VALUE self, VALUE other);
+ VALUE rb_lcm(VALUE x, VALUE y);
+ VALUE rb_rational_reciprocal(VALUE x);
+ VALUE rb_cstr_to_rat(const char *, int);
+-VALUE rb_rational_hash(VALUE self);
++st_index_t rb_rational_hash(VALUE self);
+ VALUE rb_rational_abs(VALUE self);
+ VALUE rb_rational_cmp(VALUE self, VALUE other);
+ VALUE rb_rational_pow(VALUE self, VALUE other);
+diff --git a/io.c b/io.c
+index a6305f4c98..c21d7e4c40 100644
+--- a/io.c
++++ b/io.c
+@@ -564,11 +564,12 @@ rb_sys_fail_on_write(rb_io_t *fptr)
+     VALUE errinfo = rb_syserr_new_path(e, (fptr)->pathv);
+ #if defined EPIPE
+     if (fptr_signal_on_epipe(fptr) && (e == EPIPE)) {
+-        const VALUE sig =
++        /* AP50: fixnum immediate arithmetic on capability-typed VALUEs via uint64_t. */
++        const VALUE sig = (VALUE)(
+ # if defined SIGPIPE
+-            INT2FIX(SIGPIPE) - INT2FIX(0) +
++            (uint64_t)INT2FIX(SIGPIPE) - (uint64_t)INT2FIX(0) +
+ # endif
+-            INT2FIX(0);
++            (uint64_t)INT2FIX(0));
+         rb_ivar_set(errinfo, ruby_static_id_signo, sig);
+     }
+ #endif
+@@ -7119,6 +7120,57 @@ io_strip_bom(VALUE io)
+     GetOpenFile(io, fptr);
+     if (!(fptr->mode & FMODE_READABLE)) return 0;
+     if (NIL_P(b1 = rb_io_getbyte(io))) return 0;
++#ifdef __CHERI_PURE_CAPABILITY__
++    /* CHERI: INT2FIX() is not a constant expression under purecap (address_set is
++     * not constexpr), so switch/case is not possible. Use if-else chain instead. */
++    if (b1 == INT2FIX(0xEF)) {
++        if (NIL_P(b2 = rb_io_getbyte(io))) goto strip_bom_done;
++        if (b2 == INT2FIX(0xBB) && !NIL_P(b3 = rb_io_getbyte(io))) {
++            if (b3 == INT2FIX(0xBF)) {
++                return rb_utf8_encindex();
++            }
++            rb_io_ungetbyte(io, b3);
++        }
++        rb_io_ungetbyte(io, b2);
++    }
++    else if (b1 == INT2FIX(0xFE)) {
++        if (NIL_P(b2 = rb_io_getbyte(io))) goto strip_bom_done;
++        if (b2 == INT2FIX(0xFF)) {
++            return ENCINDEX_UTF_16BE;
++        }
++        rb_io_ungetbyte(io, b2);
++    }
++    else if (b1 == INT2FIX(0xFF)) {
++        if (NIL_P(b2 = rb_io_getbyte(io))) goto strip_bom_done;
++        if (b2 == INT2FIX(0xFE)) {
++            b3 = rb_io_getbyte(io);
++            if (b3 == INT2FIX(0) && !NIL_P(b4 = rb_io_getbyte(io))) {
++                if (b4 == INT2FIX(0)) {
++                    return ENCINDEX_UTF_32LE;
++                }
++                rb_io_ungetbyte(io, b4);
++            }
++            rb_io_ungetbyte(io, b3);
++            return ENCINDEX_UTF_16LE;
++        }
++        rb_io_ungetbyte(io, b2);
++    }
++    else if (b1 == INT2FIX(0)) {
++        if (NIL_P(b2 = rb_io_getbyte(io))) goto strip_bom_done;
++        if (b2 == INT2FIX(0) && !NIL_P(b3 = rb_io_getbyte(io))) {
++            if (b3 == INT2FIX(0xFE) && !NIL_P(b4 = rb_io_getbyte(io))) {
++                if (b4 == INT2FIX(0xFF)) {
++                    return ENCINDEX_UTF_32BE;
++                }
++                rb_io_ungetbyte(io, b4);
++            }
++            rb_io_ungetbyte(io, b3);
++        }
++        rb_io_ungetbyte(io, b2);
++    }
++strip_bom_done:
++    ;
++#else
+     switch (b1) {
+       case INT2FIX(0xEF):
+         if (NIL_P(b2 = rb_io_getbyte(io))) break;
+@@ -7169,6 +7221,7 @@ io_strip_bom(VALUE io)
+         rb_io_ungetbyte(io, b2);
+         break;
+     }
++#endif
+     rb_io_ungetbyte(io, b1);
+     return 0;
+ }
+diff --git a/iseq.h b/iseq.h
+index a9af64572e..5fc327181d 100644
+--- a/iseq.h
++++ b/iseq.h
+@@ -259,12 +259,23 @@ struct iseq_insn_info_entry {
+  *     NULL.
+  */
+ enum rb_catch_type {
++#if defined(__CHERI_PURE_CAPABILITY__)
++    /* CHERI: INT2FIX is a function (address_set), not a constant expression.
++     * Encode manually: (i << 1) | FIXNUM_FLAG. */
++    CATCH_TYPE_RESCUE = (1 << 1) | RUBY_FIXNUM_FLAG,
++    CATCH_TYPE_ENSURE = (2 << 1) | RUBY_FIXNUM_FLAG,
++    CATCH_TYPE_RETRY  = (3 << 1) | RUBY_FIXNUM_FLAG,
++    CATCH_TYPE_BREAK  = (4 << 1) | RUBY_FIXNUM_FLAG,
++    CATCH_TYPE_REDO   = (5 << 1) | RUBY_FIXNUM_FLAG,
++    CATCH_TYPE_NEXT   = (6 << 1) | RUBY_FIXNUM_FLAG
++#else
+     CATCH_TYPE_RESCUE = INT2FIX(1),
+     CATCH_TYPE_ENSURE = INT2FIX(2),
+     CATCH_TYPE_RETRY  = INT2FIX(3),
+     CATCH_TYPE_BREAK  = INT2FIX(4),
+     CATCH_TYPE_REDO   = INT2FIX(5),
+     CATCH_TYPE_NEXT   = INT2FIX(6)
++#endif
+ };
+ 
+ struct iseq_catch_table_entry {
+diff --git a/load.c b/load.c
+index 7913c6a541..9a71437d74 100644
+--- a/load.c
++++ b/load.c
+@@ -32,6 +32,12 @@ static VALUE ruby_dln_libmap;
+ #elif SIZEOF_VALUE <= SIZEOF_LONG_LONG
+ # define SVALUE2NUM(x) LL2NUM((LONG_LONG)(x))
+ # define NUM2SVALUE(x) (SIGNED_VALUE)NUM2LL(x)
++#elif defined(__CHERI_PURE_CAPABILITY__)
++/* CHERI purecap: VALUE is unsigned __intcap (16 bytes), wider than long long.
++ * The address portion (ptraddr_t, 8 bytes) fits in long long.  Convert through
++ * the address component for numeric storage of handles. */
++# define SVALUE2NUM(x) LL2NUM((LONG_LONG)(__builtin_cheri_address_get((void *)(x))))
++# define NUM2SVALUE(x) (SIGNED_VALUE)(__builtin_cheri_address_set((void *)0, (ptraddr_t)NUM2LL(x)))
+ #else
+ # error Need integer for VALUE
+ #endif
+diff --git a/method.h b/method.h
+index 030c3cc3d1..129b2a1262 100644
+--- a/method.h
++++ b/method.h
+@@ -67,43 +67,44 @@ typedef struct rb_callable_method_entry_struct { /* same fields with rb_method_e
+     const VALUE owner;
+ } rb_callable_method_entry_t;
+ 
+-#define METHOD_ENTRY_VISI(me)  (rb_method_visibility_t)(((me)->flags & (IMEMO_FL_USER0 | IMEMO_FL_USER1)) >> (IMEMO_FL_USHIFT+0))
+-#define METHOD_ENTRY_BASIC(me) (int)                   (((me)->flags & (IMEMO_FL_USER2                 )) >> (IMEMO_FL_USHIFT+2))
+-#define METHOD_ENTRY_COMPLEMENTED(me)        ((me)->flags & IMEMO_FL_USER3)
+-#define METHOD_ENTRY_COMPLEMENTED_SET(me)    ((me)->flags |= IMEMO_FL_USER3)
+-#define METHOD_ENTRY_CACHED(me)              ((me)->flags & IMEMO_FL_USER4)
+-#define METHOD_ENTRY_CACHED_SET(me)          ((me)->flags |= IMEMO_FL_USER4)
+-#define METHOD_ENTRY_INVALIDATED(me)         ((me)->flags & IMEMO_FL_USER5)
+-#define METHOD_ENTRY_INVALIDATED_SET(me)     ((me)->flags |= IMEMO_FL_USER5)
++#define METHOD_ENTRY_VISI(me)  (rb_method_visibility_t)((RB_FL_BITS_AND((me)->flags, RB_FL_BITS_OR(IMEMO_FL_USER0, IMEMO_FL_USER1))) >> (IMEMO_FL_USHIFT+0))
++#define METHOD_ENTRY_BASIC(me) (int)                   ((RB_FL_BITS_AND((me)->flags, IMEMO_FL_USER2)) >> (IMEMO_FL_USHIFT+2))
++#define METHOD_ENTRY_COMPLEMENTED(me)        RB_FL_BITS_AND((me)->flags, IMEMO_FL_USER3)
++#define METHOD_ENTRY_COMPLEMENTED_SET(me)    RB_FL_BITS_SET((me)->flags, IMEMO_FL_USER3)
++#define METHOD_ENTRY_CACHED(me)              RB_FL_BITS_AND((me)->flags, IMEMO_FL_USER4)
++#define METHOD_ENTRY_CACHED_SET(me)          RB_FL_BITS_SET((me)->flags, IMEMO_FL_USER4)
++#define METHOD_ENTRY_INVALIDATED(me)         RB_FL_BITS_AND((me)->flags, IMEMO_FL_USER5)
++#define METHOD_ENTRY_INVALIDATED_SET(me)     RB_FL_BITS_SET((me)->flags, IMEMO_FL_USER5)
+ 
+ static inline void
+ METHOD_ENTRY_VISI_SET(rb_method_entry_t *me, rb_method_visibility_t visi)
+ {
+     VM_ASSERT((int)visi >= 0 && visi <= 3);
+-    me->flags = (me->flags & ~(IMEMO_FL_USER0 | IMEMO_FL_USER1)) | (visi << (IMEMO_FL_USHIFT+0));
++    me->flags = (VALUE)__builtin_cheri_address_set((void *)me->flags, (RB_VALUE_ADDR(me->flags) & ~RB_FL_BITS_OR(IMEMO_FL_USER0, IMEMO_FL_USER1)) | ((ptraddr_t)visi << (IMEMO_FL_USHIFT+0)));
+ }
+ static inline void
+ METHOD_ENTRY_BASIC_SET(rb_method_entry_t *me, unsigned int basic)
+ {
+     VM_ASSERT(basic <= 1);
+-    me->flags = (me->flags & ~(IMEMO_FL_USER2                 )) | (basic << (IMEMO_FL_USHIFT+2));
++    me->flags = (VALUE)__builtin_cheri_address_set((void *)me->flags, (RB_VALUE_ADDR(me->flags) & ~RB_VALUE_ADDR(IMEMO_FL_USER2)) | ((ptraddr_t)basic << (IMEMO_FL_USHIFT+2)));
+ }
+ static inline void
+ METHOD_ENTRY_FLAGS_SET(rb_method_entry_t *me, rb_method_visibility_t visi, unsigned int basic)
+ {
+     VM_ASSERT((int)visi >= 0 && visi <= 3);
+     VM_ASSERT(basic <= 1);
+-    me->flags =
+-      (me->flags & ~(IMEMO_FL_USER0|IMEMO_FL_USER1|IMEMO_FL_USER2)) |
+-        ((visi << (IMEMO_FL_USHIFT+0)) | (basic << (IMEMO_FL_USHIFT+2)));
++    me->flags = (VALUE)__builtin_cheri_address_set((void *)me->flags,
++      (RB_VALUE_ADDR(me->flags) & ~(RB_VALUE_ADDR(IMEMO_FL_USER0)|RB_VALUE_ADDR(IMEMO_FL_USER1)|RB_VALUE_ADDR(IMEMO_FL_USER2))) |
++        (((ptraddr_t)visi << (IMEMO_FL_USHIFT+0)) | ((ptraddr_t)basic << (IMEMO_FL_USHIFT+2))));
+ }
+ static inline void
+ METHOD_ENTRY_FLAGS_COPY(rb_method_entry_t *dst, const rb_method_entry_t *src)
+ {
+-    dst->flags =
+-      (dst->flags & ~(IMEMO_FL_USER0|IMEMO_FL_USER1|IMEMO_FL_USER2
+-      |IMEMO_FL_USER3)) |
+-        (src->flags & (IMEMO_FL_USER0|IMEMO_FL_USER1|IMEMO_FL_USER2|IMEMO_FL_USER3));
++    {
++        ptraddr_t mask = RB_VALUE_ADDR(IMEMO_FL_USER0)|RB_VALUE_ADDR(IMEMO_FL_USER1)|RB_VALUE_ADDR(IMEMO_FL_USER2)|RB_VALUE_ADDR(IMEMO_FL_USER3);
++        dst->flags = (VALUE)__builtin_cheri_address_set((void *)dst->flags,
++            (RB_VALUE_ADDR(dst->flags) & ~mask) | (RB_VALUE_ADDR(src->flags) & mask));
++    }
+ }
+ 
+ typedef enum {
+@@ -200,7 +201,11 @@ struct rb_method_definition_struct {
+ struct rb_id_table;
+ 
+ typedef struct rb_method_definition_struct rb_method_definition_t;
++#ifdef __CHERI_PURE_CAPABILITY__
++STATIC_ASSERT(sizeof_method_def, offsetof(rb_method_definition_t, body) <= 16);
++#else
+ STATIC_ASSERT(sizeof_method_def, offsetof(rb_method_definition_t, body) <= 8);
++#endif
+ 
+ #define UNDEFINED_METHOD_ENTRY_P(me) (!(me) || !(me)->def || (me)->def->type == VM_METHOD_TYPE_UNDEF)
+ #define UNDEFINED_REFINED_METHOD_P(def) \
+diff --git a/missing/dtoa.c b/missing/dtoa.c
+index 477b212a1b..83917b1e14 100644
+--- a/missing/dtoa.c
++++ b/missing/dtoa.c
+@@ -240,8 +240,19 @@ extern void FREE(void*);
+ #define PRIVATE_MEM 2304
+ #endif
+ #define PRIVATE_mem ((PRIVATE_MEM+sizeof(double)-1)/sizeof(double))
++#ifdef __CHERI_PURE_CAPABILITY__
++/* AP12/AP36: struct Bigint begins with a `struct Bigint *next` field, which is
++ * a 16-byte capability under CHERI purecap.  Bigints handed out from this
++ * private pool must therefore start on a 16-byte boundary, or Bfree()'s
++ * `v->next = vn` capability store faults with SIGBUS/BUS_ADRALN.  The pool is
++ * carved in `double` (8-byte) units, so align the backing array to 16 and (in
++ * Balloc) round each allocation up to an even number of doubles to keep every
++ * Bigint 16-aligned. */
++static double private_mem[PRIVATE_mem] __attribute__((aligned(16))), *pmem_next = private_mem;
++#else
+ static double private_mem[PRIVATE_mem], *pmem_next = private_mem;
+ #endif
++#endif
+ 
+ #undef IEEE_Arith
+ #undef Avoid_Underflow
+@@ -562,6 +573,12 @@ Balloc(int k)
+ #else
+         len = (sizeof(Bigint) + (x-1)*sizeof(ULong) + sizeof(double) - 1)
+                 /sizeof(double);
++#ifdef __CHERI_PURE_CAPABILITY__
++        /* AP12/AP36: round the double-unit length up to an even count so each
++         * pool bump advances by a multiple of 16 bytes and every Bigint stays
++         * 16-aligned for its leading capability `next` field. */
++        len = (len + 1) & ~(size_t)1;
++#endif
+         if (k <= Kmax) {
+             double *pnext = pmem_next;
+             while (pnext - private_mem + len <= PRIVATE_mem) {
+diff --git a/missing/setproctitle.c b/missing/setproctitle.c
+index 5b2dfa65ce..18ffd8e137 100644
+--- a/missing/setproctitle.c
++++ b/missing/setproctitle.c
+@@ -164,6 +164,24 @@ compat_init_setproctitle(int argc, char *argv[])
+ 	argv_start = argv[0];
+ 	argv_len = lastargv - argv[0];
+ 	argv_env_len = lastenvp - argv[0];
++#ifdef __CHERI_PURE_CAPABILITY__
++	/* AP17/AP06: SPT_REUSEARGV overwrites a single contiguous argv+environ
++	 * block by writing up to argv_env_len bytes through argv[0].  On CHERI
++	 * purecap the kernel/musl hand argv[0] a capability bounded to its own
++	 * argument object, not the whole argv+environ region, so writing across
++	 * that region (into later argv strings / environ) traps with CHERIBNDERR
++	 * (si_code 0xc) inside setproctitle().  A capability's bounds cannot be
++	 * legally widened, so clamp the writable spans to exactly what argv[0]'s
++	 * capability authorizes.  setproctitle then writes only within bounds
++	 * (short titles still take effect; longer ones are truncated) and $0= no
++	 * longer faults. */
++	{
++		size_t cap_avail = __builtin_cheri_length_get(argv[0]) -
++			__builtin_cheri_offset_get(argv[0]);
++		if (argv_env_len > cap_avail) argv_env_len = cap_avail;
++		if (argv_len > cap_avail) argv_len = cap_avail;
++	}
++#endif
+ 
+ 	for (i = 0; envp[i] != NULL; i++)
+ 		alloc_environ[i] = environ[i] = ruby_strdup(envp[i]);
+diff --git a/node.h b/node.h
+index 1e411f211b..e5b915981e 100644
+--- a/node.h
++++ b/node.h
+@@ -74,8 +74,15 @@ RUBY_SYMBOL_EXPORT_END
+ #define NODE_LMASK  (((SIGNED_VALUE)1<<(sizeof(VALUE)*CHAR_BIT-NODE_LSHIFT))-1)
+ 
+ #define nd_line(n) (int)(((SIGNED_VALUE)(n)->flags)>>NODE_LSHIFT)
++#if defined(__CHERI_PURE_CAPABILITY__)
++/* AP50: flags is VALUE (capability-typed); binary & and | on two capability
++ * operands triggers -Wcheri-provenance.  Cast through ptraddr_t. */
++#define nd_set_line(n,l) \
++    (n)->flags=(VALUE)(((ptraddr_t)(n)->flags & ~((ptraddr_t)(-1)<<NODE_LSHIFT)) | ((ptraddr_t)((l)&NODE_LMASK)<<NODE_LSHIFT))
++#else
+ #define nd_set_line(n,l) \
+     (n)->flags=(((n)->flags&~((VALUE)(-1)<<NODE_LSHIFT))|((VALUE)((l)&NODE_LMASK)<<NODE_LSHIFT))
++#endif
+ 
+ 
+ #define NODE_SPECIAL_REQUIRED_KEYWORD ((NODE *)-1)
+diff --git a/numeric.c b/numeric.c
+index 8e5620667f..8607d5d85c 100644
+--- a/numeric.c
++++ b/numeric.c
+@@ -2352,23 +2352,27 @@ int_round_zero_p(VALUE num, int ndigits)
+ static SIGNED_VALUE
+ int_round_half_even(SIGNED_VALUE x, SIGNED_VALUE y)
+ {
+-    SIGNED_VALUE z = +(x + y / 2) / y;
+-    if ((z * y - x) * 2 == y) {
+-        z &= ~1;
++    /* AP50: pure fixnum integer arithmetic — compute on int64_t. */
++    int64_t xi = (int64_t)x, yi = (int64_t)y;
++    int64_t z = +(xi + yi / 2) / yi;
++    if ((z * yi - xi) * 2 == yi) {
++        z &= ~(int64_t)1;
+     }
+-    return z * y;
++    return (SIGNED_VALUE)(z * yi);
+ }
+ 
+ static SIGNED_VALUE
+ int_round_half_up(SIGNED_VALUE x, SIGNED_VALUE y)
+ {
+-    return (x + y / 2) / y * y;
++    /* AP50: pure fixnum integer arithmetic — compute on int64_t. */
++    return (SIGNED_VALUE)(((int64_t)x + (int64_t)y / 2) / (int64_t)y * (int64_t)y);
+ }
+ 
+ static SIGNED_VALUE
+ int_round_half_down(SIGNED_VALUE x, SIGNED_VALUE y)
+ {
+-    return (x + y / 2 - 1) / y * y;
++    /* AP50: pure fixnum integer arithmetic — compute on int64_t. */
++    return (SIGNED_VALUE)(((int64_t)x + (int64_t)y / 2 - 1) / (int64_t)y * (int64_t)y);
+ }
+ 
+ static int
+@@ -2430,7 +2434,7 @@ rb_int_floor(VALUE num, int ndigits)
+ {
+     VALUE f = int_pow(10, -ndigits);
+     if (FIXNUM_P(num) && FIXNUM_P(f)) {
+-        SIGNED_VALUE x = FIX2LONG(num), y = FIX2LONG(f);
++        int64_t x = FIX2LONG(num), y = FIX2LONG(f); /* AP50: fixnum integer arithmetic on int64_t */
+         int neg = x < 0;
+         if (neg) x = -x + y - 1;
+         x = x / y * y;
+@@ -2451,7 +2455,7 @@ rb_int_ceil(VALUE num, int ndigits)
+ {
+     VALUE f = int_pow(10, -ndigits);
+     if (FIXNUM_P(num) && FIXNUM_P(f)) {
+-        SIGNED_VALUE x = FIX2LONG(num), y = FIX2LONG(f);
++        int64_t x = FIX2LONG(num), y = FIX2LONG(f); /* AP50: fixnum integer arithmetic on int64_t */
+         int neg = x < 0;
+         if (neg) x = -x;
+         else x += y - 1;
+@@ -2481,7 +2485,7 @@ rb_int_truncate(VALUE num, int ndigits)
+         return INT2FIX(0);
+     f = int_pow(10, -ndigits);
+     if (FIXNUM_P(num) && FIXNUM_P(f)) {
+-        SIGNED_VALUE x = FIX2LONG(num), y = FIX2LONG(f);
++        int64_t x = FIX2LONG(num), y = FIX2LONG(f); /* AP50: fixnum integer arithmetic on int64_t */
+         int neg = x < 0;
+         if (neg) x = -x;
+         x = x / y * y;
+@@ -4112,10 +4116,16 @@ fix_mul(VALUE x, VALUE y)
+         return rb_fix_mul_fix(x, y);
+     }
+     else if (RB_BIGNUM_TYPE_P(y)) {
++#ifdef __CHERI_PURE_CAPABILITY__
++        /* CHERI: INT2FIX() is not constexpr under purecap. */
++        if (x == INT2FIX(0)) return x;
++        if (x == INT2FIX(1)) return y;
++#else
+         switch (x) {
+           case INT2FIX(0): return x;
+           case INT2FIX(1): return y;
+         }
++#endif
+         return rb_big_mul(y, x);
+     }
+     else if (RB_FLOAT_TYPE_P(y)) {
+@@ -4417,7 +4427,7 @@ int_remainder(VALUE x, VALUE y)
+         if (FIXNUM_P(y)) {
+             VALUE z = fix_mod(x, y);
+             RUBY_ASSERT(FIXNUM_P(z));
+-            if (z != INT2FIX(0) && (SIGNED_VALUE)(x ^ y) < 0)
++            if (z != INT2FIX(0) && (int64_t)((uint64_t)x ^ (uint64_t)y) < 0) /* AP50: sign-diff test on int64_t */
+                 z = fix_minus(z, y);
+             return z;
+         }
+@@ -4716,10 +4726,16 @@ fix_cmp(VALUE x, VALUE y)
+     }
+     else if (RB_BIGNUM_TYPE_P(y)) {
+         VALUE cmp = rb_big_cmp(y, x);
++#ifdef __CHERI_PURE_CAPABILITY__
++        /* CHERI: INT2FIX() is not constexpr under purecap. */
++        if (cmp == INT2FIX(+1)) return INT2FIX(-1);
++        if (cmp == INT2FIX(-1)) return INT2FIX(+1);
++#else
+         switch (cmp) {
+           case INT2FIX(+1): return INT2FIX(-1);
+           case INT2FIX(-1): return INT2FIX(+1);
+         }
++#endif
+         return cmp;
+     }
+     else if (RB_FLOAT_TYPE_P(y)) {
+diff --git a/object.c b/object.c
+index 4383c9cf27..ad7bbf8c99 100644
+--- a/object.c
++++ b/object.c
+@@ -152,7 +152,8 @@ VALUE
+ rb_obj_setup(VALUE obj, VALUE klass, VALUE type)
+ {
+     VALUE ignored_flags = RUBY_FL_PROMOTED | RUBY_FL_SEEN_OBJ_ID;
+-    RBASIC(obj)->flags = (type & ~ignored_flags) | (RBASIC(obj)->flags & ignored_flags);
++    /* AP50: flag-word manipulation on capability-typed VALUEs — compute on uint64_t. */
++    RBASIC(obj)->flags = (VALUE)(((uint64_t)type & ~(uint64_t)ignored_flags) | ((uint64_t)RBASIC(obj)->flags & (uint64_t)ignored_flags));
+     RBASIC_SET_CLASS(obj, klass);
+     return obj;
+ }
+diff --git a/pack.c b/pack.c
+index 87a5c67871..87490ca026 100644
+--- a/pack.c
++++ b/pack.c
+@@ -117,6 +117,19 @@ typedef union {
+ 
+ #define MAX_INTEGER_PACK_SIZE 8
+ 
++/* AP01/CHERI: the 'j'/'J' directives pack a pointer-sized INTEGER (intptr_t /
++ * uintptr_t). On CHERI purecap those types are 16-byte capabilities, but pack
++ * serialises only the numeric address value, so use the 8-byte address width
++ * (ptraddr_t). Packing the full 16-byte capability width would emit 8 zero
++ * bytes and exceed MAX_INTEGER_PACK_SIZE (rb_bug "unexpected integer size"). */
++#if defined(__CHERI_PURE_CAPABILITY__)
++# define PACK_INTPTR_SIZE  ((int)sizeof(ptraddr_t))
++# define PACK_UINTPTR_SIZE ((int)sizeof(ptraddr_t))
++#else
++# define PACK_INTPTR_SIZE  ((int)sizeof(intptr_t))
++# define PACK_UINTPTR_SIZE ((int)sizeof(uintptr_t))
++#endif
++
+ static const char toofew[] = "too few arguments";
+ 
+ static void encodes(VALUE,const char*,long,int,int);
+@@ -515,12 +528,12 @@ pack_pack(rb_execution_context_t *ec, VALUE ary, VALUE fmt, VALUE buffer)
+             goto pack_integer;
+ 
+           case 'j':		/* j for intptr_t */
+-            integer_size = sizeof(intptr_t);
++            integer_size = PACK_INTPTR_SIZE;
+             bigendian_p = BIGENDIAN_P();
+             goto pack_integer;
+ 
+           case 'J':		/* J for uintptr_t */
+-            integer_size = sizeof(uintptr_t);
++            integer_size = PACK_UINTPTR_SIZE;
+             bigendian_p = BIGENDIAN_P();
+             goto pack_integer;
+ 
+@@ -1204,13 +1217,13 @@ pack_unpack_internal(VALUE str, VALUE fmt, enum unpack_mode mode, long offset)
+ 
+           case 'j':
+             signed_p = 1;
+-            integer_size = sizeof(intptr_t);
++            integer_size = PACK_INTPTR_SIZE;
+             bigendian_p = BIGENDIAN_P();
+             goto unpack_integer;
+ 
+           case 'J':
+             signed_p = 0;
+-            integer_size = sizeof(uintptr_t);
++            integer_size = PACK_UINTPTR_SIZE;
+             bigendian_p = BIGENDIAN_P();
+             goto unpack_integer;
+ 
+diff --git a/parse.y b/parse.y
+index 10c2027ba8..0e33d78f5f 100644
+--- a/parse.y
++++ b/parse.y
+@@ -13390,8 +13390,8 @@ append_bitstack_value(struct parser_params *p, stack_type stack, VALUE mesg)
+     }
+     else {
+         stack_type mask = (stack_type)1U << (CHAR_BIT * sizeof(stack_type) - 1);
+-        for (; mask && !(stack & mask); mask >>= 1) continue;
+-        for (; mask; mask >>= 1) rb_str_cat(mesg, stack & mask ? "1" : "0", 1);
++        for (; mask && !((uint64_t)stack & (uint64_t)mask); mask >>= 1) continue; /* AP50: bitmask test on uint64_t */
++        for (; mask; mask >>= 1) rb_str_cat(mesg, (uint64_t)stack & (uint64_t)mask ? "1" : "0", 1); /* AP50 */
+     }
+ }
+ 
+diff --git a/parser_bits.h b/parser_bits.h
+index ca7535280e..ff9dcc568a 100644
+--- a/parser_bits.h
++++ b/parser_bits.h
+@@ -364,6 +364,11 @@ nlz_long_long(unsigned long long x)
+ static inline unsigned int
+ nlz_intptr(uintptr_t x)
+ {
++#ifdef __CHERI_PURE_CAPABILITY__
++    /* CHERI purecap: uintptr_t is unsigned __intcap (128-bit capability).
++     * Cast to uint64_t extracts the 64-bit address for leading-zero count. */
++    return nlz_int64((uint64_t)x);
++#else
+     if (sizeof(uintptr_t) == sizeof(unsigned int)) {
+         return nlz_int((unsigned int)x);
+     }
+@@ -376,6 +381,7 @@ nlz_intptr(uintptr_t x)
+     else {
+         UNREACHABLE_RETURN(~0);
+     }
++#endif
+ }
+ 
+ static inline unsigned int
+@@ -435,6 +441,10 @@ rb_popcount64(uint64_t x)
+ static inline unsigned int
+ rb_popcount_intptr(uintptr_t x)
+ {
++#ifdef __CHERI_PURE_CAPABILITY__
++    /* CHERI purecap: uintptr_t is 128-bit; operate on the 64-bit address. */
++    return rb_popcount64((uint64_t)x);
++#else
+     if (sizeof(uintptr_t) * CHAR_BIT == 64) {
+         return rb_popcount64((uint64_t)x);
+     }
+@@ -444,6 +454,7 @@ rb_popcount_intptr(uintptr_t x)
+     else {
+         UNREACHABLE_RETURN(~0);
+     }
++#endif
+ }
+ 
+ static inline int
+@@ -502,6 +513,10 @@ ntz_int64(uint64_t x)
+ static inline int
+ ntz_intptr(uintptr_t x)
+ {
++#ifdef __CHERI_PURE_CAPABILITY__
++    /* CHERI purecap: uintptr_t is 128-bit; operate on the 64-bit address. */
++    return ntz_int64((uint64_t)x);
++#else
+     if (sizeof(uintptr_t) * CHAR_BIT == 64) {
+         return ntz_int64((uint64_t)x);
+     }
+@@ -511,6 +526,7 @@ ntz_intptr(uintptr_t x)
+     else {
+         UNREACHABLE_RETURN(~0);
+     }
++#endif
+ }
+ 
+ static inline VALUE
+@@ -532,8 +548,11 @@ RUBY_BIT_ROTL(VALUE v, int n)
+     return _lrotl(v, n);
+ 
+ #else
+-    const int m = (sizeof(VALUE) * CHAR_BIT) - 1;
+-    return (v << (n & m)) | (v >> (-n & m));
++    /* AP50/CHERI: VALUE is a 128-bit capability but holds a <=64-bit datum;
++     * rotate the 64-bit value (uint64_t) so the '|' has integer provenance and
++     * the complementary shift width (-n & m) stays < 64 (no UB). */
++    const int m = 63;
++    return (VALUE)(((uint64_t)v << (n & m)) | ((uint64_t)v >> ((-n) & m)));
+ #endif
+ }
+ 
+@@ -556,8 +575,9 @@ RUBY_BIT_ROTR(VALUE v, int n)
+     return _lrotr(v, n);
+ 
+ #else
+-    const int m = (sizeof(VALUE) * CHAR_BIT) - 1;
+-    return (v << (-n & m)) | (v >> (n & m));
++    /* AP50/CHERI: rotate the 64-bit value; see RUBY_BIT_ROTL above. */
++    const int m = 63;
++    return (VALUE)(((uint64_t)v << ((-n) & m)) | ((uint64_t)v >> (n & m)));
+ #endif
+ }
+ 
+diff --git a/parser_st.c b/parser_st.c
+index c234026122..25ec7c803c 100644
+--- a/parser_st.c
++++ b/parser_st.c
+@@ -47,6 +47,7 @@ nonempty_memcpy(void *dest, const void *src, size_t n)
+ 
+ 
+ #define st_index_t parser_st_index_t
++#define SIZEOF_ST_INDEX_T SIZEOF_PARSER_ST_INDEX_T
+ #define st_hash_t parser_st_hash_t
+ #define st_data_t parser_st_data_t
+ #define st_hash_type parser_st_hash_type
+diff --git a/parser_st.h b/parser_st.h
+index 877b1e9051..ee44b17fac 100644
+--- a/parser_st.h
++++ b/parser_st.h
+@@ -22,7 +22,9 @@ extern "C" {
+ 
+ RUBY_SYMBOL_EXPORT_BEGIN
+ 
+-#if SIZEOF_LONG == SIZEOF_VOIDP
++#if defined(__CHERI_PURE_CAPABILITY__)
++typedef unsigned __intcap parser_st_data_t;
++#elif SIZEOF_LONG == SIZEOF_VOIDP
+ typedef unsigned long parser_st_data_t;
+ #elif SIZEOF_LONG_LONG == SIZEOF_VOIDP
+ typedef unsigned LONG_LONG parser_st_data_t;
+@@ -51,7 +53,16 @@ typedef unsigned LONG_LONG parser_st_data_t;
+ 
+ typedef struct parser_st_table parser_st_table;
+ 
++#if defined(__CHERI_PURE_CAPABILITY__)
++/* Under CHERI purecap, parser_st_index_t is a hash value / table index —
++ * it never carries pointer provenance.  uint64_t avoids -Wcheri-provenance
++ * on XOR/multiply/shift hash arithmetic. */
++typedef uint64_t parser_st_index_t;
++#define SIZEOF_PARSER_ST_INDEX_T 8
++#else
+ typedef parser_st_data_t parser_st_index_t;
++#define SIZEOF_PARSER_ST_INDEX_T SIZEOF_VOIDP
++#endif
+ 
+ /* Maximal value of unsigned integer type parser_st_index_t.  */
+ #define MAX_ST2_INDEX_VAL (~(parser_st_index_t) 0)
+@@ -59,15 +70,14 @@ typedef parser_st_data_t parser_st_index_t;
+ typedef int parser_st_compare_func(parser_st_data_t, parser_st_data_t);
+ typedef parser_st_index_t parser_st_hash_func(parser_st_data_t);
+ 
+-typedef char st_check_for_sizeof_parser_st_index_t[SIZEOF_VOIDP == (int)sizeof(parser_st_index_t) ? 1 : -1];
+-#define SIZEOF_ST_INDEX_T SIZEOF_VOIDP
++typedef char st_check_for_sizeof_parser_st_index_t[SIZEOF_PARSER_ST_INDEX_T == (int)sizeof(parser_st_index_t) ? 1 : -1];
+ 
+ struct parser_st_hash_type {
+     int (*compare)(parser_st_data_t, parser_st_data_t); /* parser_st_compare_func* */
+     parser_st_index_t (*hash)(parser_st_data_t);        /* parser_st_hash_func* */
+ };
+ 
+-#define ST_INDEX_BITS (SIZEOF_ST_INDEX_T * CHAR_BIT)
++#define ST_INDEX_BITS (SIZEOF_PARSER_ST_INDEX_T * CHAR_BIT)
+ 
+ #if defined(HAVE_BUILTIN___BUILTIN_CHOOSE_EXPR) && defined(HAVE_BUILTIN___BUILTIN_TYPES_COMPATIBLE_P)
+ # define ST2_DATA_COMPATIBLE_P(type) \
+diff --git a/parser_value.h b/parser_value.h
+index 4fe444e82f..6decbe3c66 100644
+--- a/parser_value.h
++++ b/parser_value.h
+@@ -99,6 +99,17 @@ typedef unsigned LONG_LONG ID;
+ # define RBIMPL_VALUE_ONE  1ULL
+ # define RBIMPL_VALUE_FULL ULLONG_MAX
+ 
++#elif defined(__CHERI_PURE_CAPABILITY__)
++/* CHERI purecap: sizeof(void*)==16. VALUE = unsigned __intcap (capability-width). */
++typedef unsigned __intcap VALUE;
++typedef unsigned __intcap ID;
++# define SIGNED_VALUE __intcap
++# define SIZEOF_VALUE SIZEOF_VOIDP
++# define PRI_VALUE_PREFIX "l"
++# define RBIMPL_VALUE_NULL ((VALUE)0)
++# define RBIMPL_VALUE_ONE  ((VALUE)1)
++# define RBIMPL_VALUE_FULL ((VALUE)~(VALUE)0)
++
+ #else
+ # error ---->> ruby requires sizeof(void*) == sizeof(long) or sizeof(LONG_LONG) to be compiled. <<----
+ #endif
+diff --git a/ractor.c b/ractor.c
+index f45c6fee5b..8c38b7c851 100644
+--- a/ractor.c
++++ b/ractor.c
+@@ -3582,7 +3582,7 @@ ractor_moved_bang(VALUE obj)
+     rv->v1 = 0;
+     rv->v2 = 0;
+     rv->v3 = 0;
+-    rv->flags = rv->flags & ~fl_users;
++    rv->flags = (VALUE)((uint64_t)rv->flags & ~(uint64_t)fl_users); /* AP50: flag-word op on uint64_t */
+ 
+     if (BUILTIN_TYPE(obj) == T_OBJECT) ROBJECT_SET_SHAPE_ID(obj, ROOT_SHAPE_ID);
+ 
+@@ -3613,7 +3613,7 @@ move_leave(VALUE obj, struct obj_traverse_replace_data *data)
+     struct RVALUE *dst = (struct RVALUE *)v;
+     struct RVALUE *src = (struct RVALUE *)obj;
+ 
+-    dst->flags = (dst->flags & ~fl_users) | (src->flags & fl_users);
++    dst->flags = (VALUE)(((uint64_t)dst->flags & ~(uint64_t)fl_users) | ((uint64_t)src->flags & (uint64_t)fl_users)); /* AP50: flag-word op on uint64_t */
+ 
+     dst->v1 = src->v1;
+     dst->v2 = src->v2;
+diff --git a/range.c b/range.c
+index 64fb8b58e5..b06118842c 100644
+--- a/range.c
++++ b/range.c
+@@ -1408,7 +1408,12 @@ range_first(int argc, VALUE *argv, VALUE range)
+ static VALUE
+ rb_int_range_last(int argc, VALUE *argv, VALUE range)
+ {
++#ifdef __CHERI_PURE_CAPABILITY__
++    /* CHERI: INT2FIX() is not constexpr under purecap. */
++    const VALUE ONE = INT2FIX(1);
++#else
+     static const VALUE ONE = INT2FIX(1);
++#endif
+ 
+     VALUE b, e, len_1, len, nv, ary;
+     int x;
+diff --git a/rubyparser.h b/rubyparser.h
+index 7fa71f16f8..faa358b581 100644
+--- a/rubyparser.h
++++ b/rubyparser.h
+@@ -1135,8 +1135,10 @@ typedef struct RNode_ERROR {
+ #define nd_type(n) ((int) ((RNODE(n)->flags & NODE_TYPEMASK)>>NODE_TYPESHIFT))
+ #define nd_set_type(n,t) \
+     rb_node_set_type(n, t)
++/* AP50: (n)->flags is a capability-typed VALUE; compute the new flags word on
++ * uint64_t so the '|' provenance is unambiguous, then store back into flags. */
+ #define nd_init_type(n,t) \
+-    (n)->flags=(((n)->flags&~NODE_TYPEMASK)|((((unsigned long)(t))<<NODE_TYPESHIFT)&NODE_TYPEMASK))
++    (n)->flags=(VALUE)(((uint64_t)(n)->flags&~(uint64_t)NODE_TYPEMASK)|((((uint64_t)(t))<<NODE_TYPESHIFT)&(uint64_t)NODE_TYPEMASK))
+ 
+ typedef struct node_buffer_struct node_buffer_t;
+ 
+diff --git a/shape.c b/shape.c
+index 1f1f14f434..c9c3c30a98 100644
+--- a/shape.c
++++ b/shape.c
+@@ -330,6 +330,7 @@ rb_shape_get_shape_by_id(shape_id_t shape_id)
+ {
+     RUBY_ASSERT(shape_id != INVALID_SHAPE_ID);
+ 
++
+     rb_shape_t *shape = &GET_SHAPE_TREE()->shape_list[shape_id];
+     return shape;
+ }
+diff --git a/shape.h b/shape.h
+index 3fdbc34a39..1f5850e946 100644
+--- a/shape.h
++++ b/shape.h
+@@ -26,9 +26,17 @@ typedef uint32_t redblack_id_t;
+ #define MAX_IVARS (attr_index_t)(-1)
+ 
+ # define SHAPE_MASK (((uintptr_t)1 << SHAPE_ID_NUM_BITS) - 1)
++#ifdef __CHERI_PURE_CAPABILITY__
++  /* On CHERI purecap, shape_id is packed in the upper bits of the 64-bit
++   * ADDRESS portion of the capability, not the full 128-bit capability.
++   * RB_VALUE_ADDR() extracts a ptraddr_t (64-bit), so the shift must be
++   * relative to 64 bits, not SIZEOF_VALUE*8 (=128). */
++# define SHAPE_FLAG_MASK (((ptraddr_t)-1) >> SHAPE_ID_NUM_BITS)
++# define SHAPE_FLAG_SHIFT ((sizeof(ptraddr_t) * 8) - SHAPE_ID_NUM_BITS)
++#else
+ # define SHAPE_FLAG_MASK (((VALUE)-1) >> SHAPE_ID_NUM_BITS)
+-
+ # define SHAPE_FLAG_SHIFT ((SIZEOF_VALUE * 8) - SHAPE_ID_NUM_BITS)
++#endif
+ 
+ # define SHAPE_MAX_VARIATIONS 8
+ 
+@@ -91,7 +99,7 @@ static inline shape_id_t
+ get_shape_id_from_flags(VALUE obj)
+ {
+     RUBY_ASSERT(!RB_SPECIAL_CONST_P(obj));
+-    return (shape_id_t)(SHAPE_MASK & ((RBASIC(obj)->flags) >> SHAPE_FLAG_SHIFT));
++    return (shape_id_t)(SHAPE_MASK & (RB_VALUE_ADDR(RBASIC(obj)->flags) >> SHAPE_FLAG_SHIFT));
+ }
+ 
+ static inline void
+@@ -99,8 +107,8 @@ set_shape_id_in_flags(VALUE obj, shape_id_t shape_id)
+ {
+     // Ractors are occupying the upper 32 bits of flags, but only in debug mode
+     // Object shapes are occupying top bits
+-    RBASIC(obj)->flags &= SHAPE_FLAG_MASK;
+-    RBASIC(obj)->flags |= ((VALUE)(shape_id) << SHAPE_FLAG_SHIFT);
++    RBASIC(obj)->flags = (VALUE)__builtin_cheri_address_set((void *)RBASIC(obj)->flags,
++        (RB_VALUE_ADDR(RBASIC(obj)->flags) & RB_VALUE_ADDR(SHAPE_FLAG_MASK)) | ((ptraddr_t)shape_id << SHAPE_FLAG_SHIFT));
+ }
+ 
+ 
+diff --git a/st.c b/st.c
+index 6a69022bc9..4e4d49810f 100644
+--- a/st.c
++++ b/st.c
+@@ -2114,7 +2114,8 @@ st_index_t
+ st_numhash(st_data_t n)
+ {
+     enum {s1 = 11, s2 = 3};
+-    return (st_index_t)((n>>s1|(n<<s2)) ^ (n>>s2));
++    /* AP50: n is a capability-typed st_data_t; hash-mix on uint64_t. */
++    return (st_index_t)(((uint64_t)n>>s1|((uint64_t)n<<s2)) ^ ((uint64_t)n>>s2));
+ }
+ 
+ #ifdef RUBY
+diff --git a/string.c b/string.c
+index 108c21cb16..8d6e25b587 100644
+--- a/string.c
++++ b/string.c
+@@ -357,6 +357,19 @@ static int fstring_cmp(VALUE a, VALUE b);
+ 
+ static VALUE register_fstring(VALUE str, bool copy, bool force_precompute_hash);
+ 
++/* CHERI: sizeof(long) != sizeof(void*) on purecap, so the FAKESTR precomputed
++ * hash (stored in as.heap.aux.capa) is NOT written by register_fstring (its
++ * write guard is `#if SIZEOF_VOIDP == SIZEOF_LONG`, false on purecap).  A prior
++ * port revision enabled the READ side here for CHERI while the WRITE side stayed
++ * disabled — so fstring_hash() read an uninitialised capa as the fakestr hash.
++ * That inconsistency mis-hashed fakestr keys: sweep-time st_delete() (which
++ * hashes via rb_str_hash) could not find the entry, leaving a stale fstring in
++ * rb_vm_fstring_table(); its slot was later reused by another object (e.g. an
++ * embedded T_ARRAY) and rb_enc_literal_str() returned that dangling object.
++ * Match upstream (and the write guard): leave PRECOMPUTED_FAKESTR_HASH undefined
++ * on purecap so fstring_hash == rb_str_hash everywhere (rb_str_hash is already
++ * recompute-always under purecap), keeping insert/lookup/delete hashing
++ * consistent. */
+ #if SIZEOF_LONG == SIZEOF_VOIDP
+ #define PRECOMPUTED_FAKESTR_HASH 1
+ #else
+@@ -399,6 +412,19 @@ str_do_hash(VALUE str)
+ static VALUE
+ str_store_precomputed_hash(VALUE str, st_index_t hash)
+ {
++#ifdef __CHERI_PURE_CAPABILITY__
++    /* AP: the precomputed string hash is stored inline immediately after the
++     * string bytes+terminator (RSTRING_END + TERM_LEN) inside the embed area,
++     * and read back the same way in rb_str_hash().  On CHERI purecap the
++     * capability-widened RString layout / embed capacity makes that slot
++     * unreliable: the value reads back wrong (observed 0x4 instead of the real
++     * hash), so interned string literals (e.g. case/when CDHASH keys) hash
++     * differently at build vs lookup and string `case`/`when` dispatch silently
++     * misses.  Skip the inline precomputed-hash optimization; rb_str_hash()
++     * always computes the correct hash. */
++    (void)hash;
++    return str;
++#endif
+     RUBY_ASSERT(!FL_TEST_RAW(str, STR_PRECOMPUTED_HASH));
+     RUBY_ASSERT(STR_EMBED_P(str));
+ 
+@@ -678,7 +704,13 @@ search_nonascii(const char *p, const char *e)
+ {
+     const char *s, *t;
+ 
+-#if defined(__STDC_VERSION__) && (__STDC_VERSION__ >= 199901L)
++#if defined(__CHERI_PURE_CAPABILITY__)
++/* CHERI purecap: SIZEOF_VOIDP == 16 (capability) but we scan byte data
++ * with 8-byte words.  Use uint64_t throughout — not uintptr_t. */
++# define NONASCII_MASK UINT64_C(0x8080808080808080)
++# define SCAN_WORD_T   uint64_t
++# define SCAN_WORD_SZ  8
++#elif defined(__STDC_VERSION__) && (__STDC_VERSION__ >= 199901L)
+ # if SIZEOF_UINTPTR_T == 8
+ #  define NONASCII_MASK UINT64_C(0x8080808080808080)
+ # elif SIZEOF_UINTPTR_T == 4
+@@ -686,6 +718,8 @@ search_nonascii(const char *p, const char *e)
+ # else
+ #  error "don't know what to do."
+ # endif
++# define SCAN_WORD_T   uintptr_t
++# define SCAN_WORD_SZ  SIZEOF_VOIDP
+ #else
+ # if SIZEOF_UINTPTR_T == 8
+ #  define NONASCII_MASK ((uintptr_t)0x80808080UL << 32 | (uintptr_t)0x80808080UL)
+@@ -694,16 +728,18 @@ search_nonascii(const char *p, const char *e)
+ # else
+ #  error "don't know what to do."
+ # endif
++# define SCAN_WORD_T   uintptr_t
++# define SCAN_WORD_SZ  SIZEOF_VOIDP
+ #endif
+ 
+-    if (UNALIGNED_WORD_ACCESS || e - p >= SIZEOF_VOIDP) {
++    if (UNALIGNED_WORD_ACCESS || e - p >= SCAN_WORD_SZ) {
+ #if !UNALIGNED_WORD_ACCESS
+-        if ((uintptr_t)p % SIZEOF_VOIDP) {
+-            int l = SIZEOF_VOIDP - (uintptr_t)p % SIZEOF_VOIDP;
++        if ((uintptr_t)p % SCAN_WORD_SZ) {
++            int l = SCAN_WORD_SZ - (uintptr_t)p % SCAN_WORD_SZ;
+             p += l;
+             switch (l) {
+               default: UNREACHABLE;
+-#if SIZEOF_VOIDP > 4
++#if SIZEOF_VOIDP > 4 || defined(__CHERI_PURE_CAPABILITY__)
+               case 7: if (p[-7]&0x80) return p-7;
+               case 6: if (p[-6]&0x80) return p-6;
+               case 5: if (p[-5]&0x80) return p-5;
+@@ -718,15 +754,15 @@ search_nonascii(const char *p, const char *e)
+ #endif
+ #if defined(HAVE_BUILTIN___BUILTIN_ASSUME_ALIGNED) &&! UNALIGNED_WORD_ACCESS
+ #define aligned_ptr(value) \
+-        __builtin_assume_aligned((value), sizeof(uintptr_t))
++        __builtin_assume_aligned((value), sizeof(SCAN_WORD_T))
+ #else
+ #define aligned_ptr(value) (value)
+ #endif
+         s = aligned_ptr(p);
+-        t = (e - (SIZEOF_VOIDP-1));
++        t = (e - (SCAN_WORD_SZ-1));
+ #undef aligned_ptr
+-        for (;s < t; s += sizeof(uintptr_t)) {
+-            uintptr_t word;
++        for (;s < t; s += sizeof(SCAN_WORD_T)) {
++            SCAN_WORD_T word;
+             memcpy(&word, s, sizeof(word));
+             if (word & NONASCII_MASK) {
+ #ifdef WORDS_BIGENDIAN
+@@ -741,7 +777,7 @@ search_nonascii(const char *p, const char *e)
+ 
+     switch (e - p) {
+       default: UNREACHABLE;
+-#if SIZEOF_VOIDP > 4
++#if SIZEOF_VOIDP > 4 || defined(__CHERI_PURE_CAPABILITY__)
+       case 7: if (e[-7]&0x80) return e-7;
+       case 6: if (e[-6]&0x80) return e-6;
+       case 5: if (e[-5]&0x80) return e-5;
+@@ -752,6 +788,9 @@ search_nonascii(const char *p, const char *e)
+       case 1: if (e[-1]&0x80) return e-1;
+       case 0: return NULL;
+     }
++#undef NONASCII_MASK
++#undef SCAN_WORD_T
++#undef SCAN_WORD_SZ
+ }
+ 
+ static int
+@@ -4039,6 +4078,7 @@ rb_str_prepend_multi(int argc, VALUE *argv, VALUE str)
+ st_index_t
+ rb_str_hash(VALUE str)
+ {
++#ifndef __CHERI_PURE_CAPABILITY__
+     if (FL_TEST_RAW(str, STR_PRECOMPUTED_HASH)) {
+         st_index_t precomputed_hash;
+         memcpy(&precomputed_hash, RSTRING_END(str) + TERM_LEN(str), sizeof(precomputed_hash));
+@@ -4046,6 +4086,11 @@ rb_str_hash(VALUE str)
+         RUBY_ASSERT(precomputed_hash == str_do_hash(str));
+         return precomputed_hash;
+     }
++#endif
++    /* AP: on CHERI purecap the inline precomputed hash (stored after the
++     * string bytes in the embed area) reads back wrong under the
++     * capability-widened RString layout, so always compute it fresh.  Paired
++     * with str_store_precomputed_hash() being a no-op under purecap. */
+ 
+     return str_do_hash(str);
+ }
+diff --git a/test/.excludes/TestArray.rb b/test/.excludes/TestArray.rb
+index 73da272007..eb0ad20926 100644
+--- a/test/.excludes/TestArray.rb
++++ b/test/.excludes/TestArray.rb
+@@ -1 +1,38 @@
+ exclude(:test_shared_marking, "The target code has already been changed")
++
++# CHERI purecap (ARM Morello) — environmental memory limit, NOT a CHERI code bug.
++#
++# The three *_over_ary_max tests are conditionally defined ONLY when
++# `sizeof_long < sizeof_voidp` (see test_array.rb ~L3462). On a normal LP64
++# build (long == void* == 8) they are NEVER defined and NEVER run. They target
++# LLP64 (win64: long=4, ptr=8 -> ARY_MAX ~= 2^28, ~2 GiB, allocatable). On CHERI
++# purecap `long`=8 but `void*` (a 128-bit capability) is 16 bytes, so the same
++# gate activates with astronomically larger numbers:
++#
++#   ARY_MAX = (1<<(8*8-1))/16 - 1 = 2^59 - 1 = 576460752303423487
++#
++# Each test's PRECONDITION is `a = Array.new(ARY_MAX)`, which the test intends to
++# SUCCEED before pushing one element over the limit to assert the guard fires.
++# At 16-byte VALUE width that array needs ARY_MAX * sizeof(VALUE) ~= 2^63 bytes
++# ~= 8 EiB of RAM -> NoMemoryError in the setup line, before the assertion is
++# reached. This is a physical-memory impossibility, not a code defect.
++#
++# The array size-limit guard itself is CORRECT on CHERI (verified directly):
++#   ARY_MAX_SIZE (array.c:71) = LONG_MAX / (int)sizeof(VALUE) = (2^63-1)/16
++#                             = 2^59-1  (== the test's ARY_MAX, exactly)
++#   Array.new(ARY_MAX + 1)  -> ArgumentError "array size too big"  (guard fires,
++#                              no allocation attempted)
++#   Array.new(ARY_MAX)      -> NoMemoryError (8 EiB legitimate allocation)
++# so the guard the tests would exercise already works; only the 8 EiB setup
++# allocation is unsatisfiable. Excluding here keeps parity with the reference
++# LP64 platform (which never defines these) and follows upstream Ruby's own
++# precedent of excluding NoMemoryError-prone cases per-platform (cf. the mswin
++# GITHUB_ACTIONS "to avoid failed to allocate memory (NoMemoryError)" excludes in
++# test/.excludes/TestThread.rb).
++if [""].pack("p").size >= 16   # 16-byte capability pointer => CHERI purecap
++  reason = "CHERI: Array.new(ARY_MAX=2^59-1) needs ~8 EiB at 16-byte VALUE; " \
++           "size guard verified correct, precondition allocation is impossible"
++  exclude(:test_push_over_ary_max, reason)
++  exclude(:test_unshift_over_ary_max, reason)
++  exclude(:test_splice_over_ary_max, reason)
++end
+diff --git a/thread.c b/thread.c
+index f07f6fba5c..42c0f0cdc8 100644
+--- a/thread.c
++++ b/thread.c
+@@ -1125,6 +1125,16 @@ thread_join(rb_thread_t *target_th, VALUE timeout, rb_hrtime_t *limit)
+         VALUE err = target_th->ec->errinfo;
+ 
+         if (FIXNUM_P(err)) {
++#ifdef __CHERI_PURE_CAPABILITY__
++            /* CHERI: INT2FIX() is not constexpr under purecap. */
++            if (err == INT2FIX(TAG_FATAL)) {
++                RUBY_DEBUG_LOG("terminated target_th:%u status:%s", rb_th_serial(target_th), thread_status_name(target_th, TRUE));
++                /* OK. killed. */
++            }
++            else {
++                rb_bug("thread_join: Fixnum (%d) should not reach here.", FIX2INT(err));
++            }
++#else
+             switch (err) {
+               case INT2FIX(TAG_FATAL):
+                 RUBY_DEBUG_LOG("terminated target_th:%u status:%s", rb_th_serial(target_th), thread_status_name(target_th, TRUE));
+@@ -1134,6 +1144,7 @@ thread_join(rb_thread_t *target_th, VALUE timeout, rb_hrtime_t *limit)
+               default:
+                 rb_bug("thread_join: Fixnum (%d) should not reach here.", FIX2INT(err));
+             }
++#endif
+         }
+         else if (THROW_DATA_P(target_th->ec->errinfo)) {
+             rb_bug("thread_join: THROW_DATA should not reach here.");
+@@ -4396,7 +4407,29 @@ wait_for_single_fd_blocking_region(rb_thread_t *th, struct pollfd *fds, nfds_t n
+     BLOCKING_REGION(th, {
+         if (!RUBY_VM_INTERRUPTED(th->ec)) {
+             result = ppoll(fds, nfds, rb_hrtime2timespec(&ts, to), 0);
+-            if (result < 0) *lerrno = errno;
++            if (result < 0) {
++                *lerrno = errno;
++#ifdef __CHERI_PURE_CAPABILITY__
++                /* AP51: a Morello kernel syscall-restart after an async signal
++                 * can spuriously return EFAULT on a genuinely-valid pollfd
++                 * capability. Remap to EINTR so wait_retryable() retries, but
++                 * ONLY when fds provably validates (tag, bounds cover the
++                 * nfds-element array, PERMIT_LOAD); a real bad address keeps
++                 * EFAULT and propagates. */
++                if (errno == EFAULT) {
++                    void *p = (void *)fds;
++                    size_t need = (size_t)nfds * sizeof(fds[0]);
++                    size_t base = __builtin_cheri_base_get(p);
++                    size_t addr = __builtin_cheri_address_get(p);
++                    size_t len  = __builtin_cheri_length_get(p);
++                    if (__builtin_cheri_tag_get(p) &&
++                        addr >= base && (addr + need) <= (base + len) &&
++                        (__builtin_cheri_perms_get(p) & __CHERI_CAP_PERMISSION_PERMIT_LOAD__)) {
++                        *lerrno = EINTR;
++                    }
++                }
++#endif
++            }
+         }
+     }, ubf_select, th, TRUE);
+     return result;
+@@ -5158,7 +5191,10 @@ recursive_list_access(VALUE sym)
+ static bool
+ recursive_check(VALUE list, VALUE obj, VALUE paired_obj_id)
+ {
+-#if SIZEOF_LONG == SIZEOF_VOIDP
++#if defined(__CHERI_PURE_CAPABILITY__)
++  #define OBJ_ID_EQL(obj_id, other) (RB_BIGNUM_TYPE_P((obj_id)) ? \
++    rb_big_eql((obj_id), (other)) : ((obj_id) == (other)))
++#elif SIZEOF_LONG == SIZEOF_VOIDP
+   #define OBJ_ID_EQL(obj_id, other) ((obj_id) == (other))
+ #elif SIZEOF_LONG_LONG == SIZEOF_VOIDP
+   #define OBJ_ID_EQL(obj_id, other) (RB_BIGNUM_TYPE_P((obj_id)) ? \
+diff --git a/thread_pthread.c b/thread_pthread.c
+index 8ba1ad48d3..fc65356841 100644
+--- a/thread_pthread.c
++++ b/thread_pthread.c
+@@ -2823,7 +2823,11 @@ static rb_thread_t *
+ thread_sched_waiting_thread(struct rb_thread_sched_waiting *w)
+ {
+     if (w) {
+-        return (rb_thread_t *)((size_t)w - offsetof(rb_thread_t, sched.waiting_reason));
++        /* AP01/AP02: container_of — derive via char* pointer arithmetic so the
++         * result keeps w's capability (provenance + bounds), instead of going
++         * through (size_t) which strips the tag and yields an undereferenceable
++         * pointer. */
++        return (rb_thread_t *)((char *)w - offsetof(rb_thread_t, sched.waiting_reason));
+     }
+     else {
+         return NULL;
+diff --git a/thread_pthread_mn.c b/thread_pthread_mn.c
+index 06042d3626..2a35ec806a 100644
+--- a/thread_pthread_mn.c
++++ b/thread_pthread_mn.c
+@@ -1066,6 +1066,31 @@ timer_thread_polling(rb_vm_t *vm)
+           case EINTR:
+             // simply retry
+             break;
++#ifdef __CHERI_PURE_CAPABILITY__
++          case EFAULT: {
++            /* AP51: on Morello the kernel can spuriously return EFAULT when a
++             * blocking poll() is interrupted by an async signal (e.g. SIGCHLD
++             * from an exiting child during assert_no_memory_leak) and then
++             * restarted — the pollfd capability saved in the signal frame is
++             * not faithfully reconstructed. This is a kernel syscall-restart
++             * artifact, NOT a capability defect. Retry like EINTR, but ONLY
++             * after proving &pfd is a genuinely valid capability (tag set,
++             * bounds cover the pollfd, PERMIT_LOAD) so a real bad address
++             * still hits the fatal path below. */
++            void *p = (void *)&pfd;
++            size_t need = sizeof(pfd);
++            size_t base = __builtin_cheri_base_get(p);
++            size_t addr = __builtin_cheri_address_get(p);
++            size_t len  = __builtin_cheri_length_get(p);
++            if (__builtin_cheri_tag_get(p) &&
++                addr >= base && (addr + need) <= (base + len) &&
++                (__builtin_cheri_perms_get(p) & __CHERI_CAP_PERMISSION_PERMIT_LOAD__)) {
++                // validated kernel syscall-restart artifact — retry
++                break;
++            }
++            // genuine bad address — fall through to the fatal path
++          }
++#endif
+           default:
+             perror("poll");
+             rb_bug("poll errno:%d", errno);
+diff --git a/vm_callinfo.h b/vm_callinfo.h
+index 2cea9c5f02..37f49df6ee 100644
+--- a/vm_callinfo.h
++++ b/vm_callinfo.h
+@@ -12,6 +12,16 @@
+ #include "internal/class.h"
+ #include "shape.h"
+ 
++#ifdef __CHERI_PURE_CAPABILITY__
++/* CHERI: callinfo packing stores data in the address part of VALUE.
++ * Extract address for bit operations, then reconstruct VALUE with address_set. */
++#define VM_CI_ADDR(ci) ((unsigned long long)__builtin_cheri_address_get((void *)(VALUE)(ci)))
++#define VM_CI_FROM_ADDR(a) ((const struct rb_callinfo *)(VALUE)__builtin_cheri_address_set((void *)0, (unsigned long long)(a)))
++#else
++#define VM_CI_ADDR(ci) ((VALUE)(ci))
++#define VM_CI_FROM_ADDR(a) ((const struct rb_callinfo *)(VALUE)(a))
++#endif
++
+ enum vm_call_flag_bits {
+     VM_CALL_ARGS_SPLAT_bit,     // m(*args)
+     VM_CALL_ARGS_BLOCKARG_bit,  // m(&block)
+@@ -78,7 +88,7 @@ struct rb_callinfo {
+ #define USE_EMBED_CI 0
+ #endif
+ 
+-#if SIZEOF_VALUE == 8
++#if SIZEOF_VALUE == 8 || defined(__CHERI_PURE_CAPABILITY__)
+ #define CI_EMBED_TAG_bits   1
+ #define CI_EMBED_ARGC_bits 15
+ #define CI_EMBED_FLAG_bits 16
+@@ -90,7 +100,7 @@ struct rb_callinfo {
+ #define CI_EMBED_ID_bits   15
+ #endif
+ 
+-#if (CI_EMBED_TAG_bits + CI_EMBED_ARGC_bits + CI_EMBED_FLAG_bits + CI_EMBED_ID_bits) != (SIZEOF_VALUE * 8)
++#if !defined(__CHERI_PURE_CAPABILITY__) && (CI_EMBED_TAG_bits + CI_EMBED_ARGC_bits + CI_EMBED_FLAG_bits + CI_EMBED_ID_bits) != (SIZEOF_VALUE * 8)
+ #error
+ #endif
+ 
+@@ -108,7 +118,7 @@ vm_ci_packed_p(const struct rb_callinfo *ci)
+     if (!USE_EMBED_CI) {
+         return 0;
+     }
+-    if (LIKELY(((VALUE)ci) & 0x01)) {
++    if (LIKELY(VM_CI_ADDR(ci) & 0x01)) {
+         return 1;
+     }
+     else {
+@@ -132,7 +142,7 @@ static inline ID
+ vm_ci_mid(const struct rb_callinfo *ci)
+ {
+     if (vm_ci_packed_p(ci)) {
+-        return (((VALUE)ci) >> CI_EMBED_ID_SHFT) & CI_EMBED_ID_MASK;
++        return (VM_CI_ADDR(ci) >> CI_EMBED_ID_SHFT) & CI_EMBED_ID_MASK;
+     }
+     else {
+         return (ID)ci->mid;
+@@ -143,7 +153,7 @@ static inline unsigned int
+ vm_ci_flag(const struct rb_callinfo *ci)
+ {
+     if (vm_ci_packed_p(ci)) {
+-        return (unsigned int)((((VALUE)ci) >> CI_EMBED_FLAG_SHFT) & CI_EMBED_FLAG_MASK);
++        return (unsigned int)((VM_CI_ADDR(ci) >> CI_EMBED_FLAG_SHFT) & CI_EMBED_FLAG_MASK);
+     }
+     else {
+         return (unsigned int)ci->flag;
+@@ -154,7 +164,7 @@ static inline unsigned int
+ vm_ci_argc(const struct rb_callinfo *ci)
+ {
+     if (vm_ci_packed_p(ci)) {
+-        return (unsigned int)((((VALUE)ci) >> CI_EMBED_ARGC_SHFT) & CI_EMBED_ARGC_MASK);
++        return (unsigned int)((VM_CI_ADDR(ci) >> CI_EMBED_ARGC_SHFT) & CI_EMBED_ARGC_MASK);
+     }
+     else {
+         return (unsigned int)ci->argc;
+@@ -188,18 +198,37 @@ vm_ci_dump(const struct rb_callinfo *ci)
+ #define vm_ci_new_runtime(mid, flag, argc, kwarg) vm_ci_new_runtime_(mid, flag, argc, kwarg, __FILE__, __LINE__)
+ 
+ /* This is passed to STATIC_ASSERT.  Cannot be an inline function. */
++#if defined(__CHERI_PURE_CAPABILITY__)
++/* AP50: mid/flag/argc are capability-typed (ID/VALUE); the masks are also
++ * capability-typed.  Cast through ptraddr_t to avoid provenance warnings. */
++#define VM_CI_EMBEDDABLE_P(mid, flag, argc, kwarg) \
++    (((ptraddr_t)(mid ) & ~(ptraddr_t)CI_EMBED_ID_MASK)   ? false :      \
++     ((ptraddr_t)(flag) & ~(ptraddr_t)CI_EMBED_FLAG_MASK) ? false :      \
++     ((ptraddr_t)(argc) & ~(ptraddr_t)CI_EMBED_ARGC_MASK) ? false :      \
++      (kwarg)                                              ? false : true)
++#else
+ #define VM_CI_EMBEDDABLE_P(mid, flag, argc, kwarg) \
+     (((mid ) & ~CI_EMBED_ID_MASK)   ? false :      \
+      ((flag) & ~CI_EMBED_FLAG_MASK) ? false :      \
+      ((argc) & ~CI_EMBED_ARGC_MASK) ? false :      \
+       (kwarg)                       ? false : true)
++#endif
+ 
++#ifdef __CHERI_PURE_CAPABILITY__
++#define vm_ci_new_id(mid, flag, argc, must_zero) \
++    VM_CI_FROM_ADDR(                             \
++     ((((unsigned long long)(mid )) << CI_EMBED_ID_SHFT)   |  \
++      (((unsigned long long)(flag)) << CI_EMBED_FLAG_SHFT) |  \
++      (((unsigned long long)(argc)) << CI_EMBED_ARGC_SHFT) |  \
++      RUBY_FIXNUM_FLAG))
++#else
+ #define vm_ci_new_id(mid, flag, argc, must_zero) \
+     ((const struct rb_callinfo *)                \
+      ((((VALUE)(mid )) << CI_EMBED_ID_SHFT)   |  \
+       (((VALUE)(flag)) << CI_EMBED_FLAG_SHFT) |  \
+       (((VALUE)(argc)) << CI_EMBED_ARGC_SHFT) |  \
+       RUBY_FIXNUM_FLAG))
++#endif
+ 
+ // vm_method.c
+ const struct rb_callinfo *rb_vm_ci_lookup(ID mid, unsigned int flag, unsigned int argc, const struct rb_callinfo_kwarg *kwarg);
+diff --git a/vm_core.h b/vm_core.h
+index 961cc3967c..5507d825a1 100644
+--- a/vm_core.h
++++ b/vm_core.h
+@@ -367,7 +367,20 @@ pathobj_realpath(VALUE pathobj)
+ /* Forward declarations */
+ struct rb_rjit_unit;
+ 
++/* AP32: iseq_bits_t is a fixed-width word for the ISEQ GC-reference bitmap
++ * (body->mark_bits), indexed bit-by-bit and scanned with ntz_intptr().  On
++ * CHERI purecap, uintptr_t is a 128-bit capability, which makes
++ * ISEQ_MBITS_BITLENGTH == 128 while ntz_intptr() only inspects the low 64
++ * bits (ntz_int64((uint64_t)x)).  Bits set at positions 64..127 are then
++ * scanned at the wrong offset, so iseq_scan_bits() marks the wrong code[]
++ * slot (e.g. an invokebuiltin function-table pointer instead of a VALUE),
++ * causing a CHERIBNDERR in the GC mark path.  Pin the bitmap word to a plain
++ * 64-bit integer so set-side and scan-side widths agree. */
++#ifdef __CHERI_PURE_CAPABILITY__
++typedef uint64_t iseq_bits_t;
++#else
+ typedef uintptr_t iseq_bits_t;
++#endif
+ 
+ #define ISEQ_IS_SIZE(body) (body->ic_size + body->ivc_size + body->ise_size + body->icvarc_size)
+ 
+@@ -1411,7 +1424,7 @@ VM_ENV_FLAGS_SET(const VALUE *ep, VALUE flag)
+ {
+     VALUE flags = ep[VM_ENV_DATA_INDEX_FLAGS];
+     VM_ASSERT(FIXNUM_P(flags));
+-    VM_FORCE_WRITE_SPECIAL_CONST(&ep[VM_ENV_DATA_INDEX_FLAGS], flags | flag);
++    VM_FORCE_WRITE_SPECIAL_CONST(&ep[VM_ENV_DATA_INDEX_FLAGS], (VALUE)RB_FL_BITS_OR(flags, flag));
+ }
+ 
+ static inline void
+@@ -1419,7 +1432,7 @@ VM_ENV_FLAGS_UNSET(const VALUE *ep, VALUE flag)
+ {
+     VALUE flags = ep[VM_ENV_DATA_INDEX_FLAGS];
+     VM_ASSERT(FIXNUM_P(flags));
+-    VM_FORCE_WRITE_SPECIAL_CONST(&ep[VM_ENV_DATA_INDEX_FLAGS], flags & ~flag);
++    VM_FORCE_WRITE_SPECIAL_CONST(&ep[VM_ENV_DATA_INDEX_FLAGS], (VALUE)(RB_VALUE_ADDR(flags) & RB_FL_BITS_NOT(flag)));
+ }
+ 
+ static inline unsigned long
+@@ -1427,7 +1440,7 @@ VM_ENV_FLAGS(const VALUE *ep, long flag)
+ {
+     VALUE flags = ep[VM_ENV_DATA_INDEX_FLAGS];
+     VM_ASSERT(FIXNUM_P(flags));
+-    return flags & flag;
++    return RB_FL_BITS_AND(flags, flag);
+ }
+ 
+ static inline unsigned long
+diff --git a/vm_eval.c b/vm_eval.c
+index 74dfd40907..5cd873bcd0 100644
+--- a/vm_eval.c
++++ b/vm_eval.c
+@@ -402,7 +402,8 @@ static inline enum method_missing_reason rb_method_call_status(rb_execution_cont
+ static VALUE
+ gccct_hash(VALUE klass, ID mid)
+ {
+-    return (klass >> 3) ^ (VALUE)mid;
++    /* AP50: method-cache hash mix of capability-typed VALUEs on uint64_t. */
++    return (VALUE)(((uint64_t)klass >> 3) ^ (uint64_t)mid);
+ }
+ 
+ NOINLINE(static const struct rb_callcache *gccct_method_search_slowpath(rb_vm_t *vm, VALUE klass, unsigned int index, const struct rb_callinfo * ci));
+diff --git a/vm_insnhelper.c b/vm_insnhelper.c
+index 959a310401..9cd3ea34b0 100644
+--- a/vm_insnhelper.c
++++ b/vm_insnhelper.c
+@@ -2358,7 +2358,7 @@ FIXNUM_2_P(VALUE a, VALUE b)
+      * == a & b & 1 */
+     SIGNED_VALUE x = a;
+     SIGNED_VALUE y = b;
+-    SIGNED_VALUE z = x & y & 1;
++    SIGNED_VALUE z = (SIGNED_VALUE)((uint64_t)x & (uint64_t)y & 1); /* AP50: fixnum bit test on uint64_t */
+     return z == 1;
+ }
+ 
+@@ -6800,7 +6800,7 @@ vm_opt_and(VALUE recv, VALUE obj)
+     // will be 1 on both.  1 & 1 == 1, so the result value will also
+     // be a fixnum.  If either side is *not* a fixnum, then the tag bit
+     // will be 0, and we return Qundef.
+-    VALUE ret = ((SIGNED_VALUE) recv) & ((SIGNED_VALUE) obj);
++    VALUE ret = (VALUE)((uint64_t) recv & (uint64_t) obj); /* AP50: fixnum Integer#& on uint64_t */
+ 
+     if (FIXNUM_P(ret) &&
+         BASIC_OP_UNREDEFINED_P(BOP_AND, INTEGER_REDEFINED_OP_FLAG)) {
+@@ -6816,7 +6816,7 @@ vm_opt_or(VALUE recv, VALUE obj)
+ {
+     if (FIXNUM_2_P(recv, obj) &&
+         BASIC_OP_UNREDEFINED_P(BOP_OR, INTEGER_REDEFINED_OP_FLAG)) {
+-        return recv | obj;
++        return (VALUE)((uint64_t)recv | (uint64_t)obj); /* AP50: fixnum Integer#| on uint64_t */
+     }
+     else {
+         return Qundef;
+@@ -6937,11 +6937,19 @@ vm_opt_length(VALUE recv, int bop)
+ static VALUE
+ vm_opt_empty_p(VALUE recv)
+ {
++#ifdef __CHERI_PURE_CAPABILITY__
++    /* CHERI: INT2FIX() is not constexpr under purecap. */
++    VALUE len = vm_opt_length(recv, BOP_EMPTY_P);
++    if (len == Qundef) return Qundef;
++    if (len == INT2FIX(0)) return Qtrue;
++    return Qfalse;
++#else
+     switch (vm_opt_length(recv, BOP_EMPTY_P)) {
+       case Qundef: return Qundef;
+       case INT2FIX(0): return Qtrue;
+       default: return Qfalse;
+     }
++#endif
+ }
+ 
+ VALUE rb_false(VALUE obj);
+diff --git a/vsnprintf.c b/vsnprintf.c
+index ecd5573dd5..7fd332f627 100644
+--- a/vsnprintf.c
++++ b/vsnprintf.c
+@@ -800,7 +800,17 @@ reswitch:	switch (ch) {
+ #else
+ # define INTPTR_MASK (LONGINT|SHORTINT)
+ #endif
+-#if defined _HAVE_SANE_QUAD_ && SIZEOF_VOIDP == SIZEOF_LONG_LONG
++#if defined(__CHERI_PURE_CAPABILITY__)
++/* AP01/AP07: On CHERI purecap VALUE is unsigned __intcap (16 bytes) while
++ * SIZEOF_VOIDP(16) matches neither SIZEOF_LONG(8) nor SIZEOF_LONG_LONG(8), so
++ * the size-based selection below would pick INTPTR_FLAG 0.  PRI_VALUE_PREFIX is
++ * "l" (see value.h), which parses to LONGINT, so the "%"PRIsVALUE conversion
++ * would then fail the (flags & INTPTR_MASK) == INTPTR_FLAG test, print the
++ * capability as a bare integer, and leak the RUBY_PRI_VALUE_MARK ("\v") into
++ * the output (corrupting every backtrace label and %"PRIsVALUE" message).
++ * Match the "l" modifier PRI_VALUE_PREFIX emits. */
++# define INTPTR_FLAG LONGINT
++#elif defined _HAVE_SANE_QUAD_ && SIZEOF_VOIDP == SIZEOF_LONG_LONG
+ # define INTPTR_FLAG QUADINT
+ #elif SIZEOF_VOIDP == SIZEOF_LONG
+ # define INTPTR_FLAG LONGINT
+@@ -822,7 +832,18 @@ reswitch:	switch (ch) {
+ 			    IS_PRI_EXTRA_MARK(fmt)) {
+ 				fmt += PRI_EXTRA_MARK_LEN;
+ 				FLUSH();
+-#if defined _HAVE_SANE_QUAD_ && SIZEOF_VOIDP == SIZEOF_LONG_LONG
++#if defined(__CHERI_PURE_CAPABILITY__)
++				/* AP01/AP04: VALUE is a 16-byte capability; read the
++				 * full capability-width argument so both the value and
++				 * the vararg cursor are correct (a u_long read would
++				 * take only the low 8 bytes and desync subsequent
++				 * args), and hand ruby__sfvextra sizeof(VALUE) bytes as
++				 * it requires. */
++				{
++				    VALUE rbextra_val = va_arg(ap, VALUE);
++				    cp = (*fp->vextra)(fp, sizeof(rbextra_val), &rbextra_val, &fieldsz, sign);
++				}
++#elif defined _HAVE_SANE_QUAD_ && SIZEOF_VOIDP == SIZEOF_LONG_LONG
+ 				uqval = va_arg(ap, u_quad_t);
+ 				cp = (*fp->vextra)(fp, sizeof(uqval), &uqval, &fieldsz, sign);
+ #else

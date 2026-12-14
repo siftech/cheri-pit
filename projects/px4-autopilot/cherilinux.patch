@@ -1,0 +1,638 @@
+diff --git a/boards/px4/sitl/cheri.px4board b/boards/px4/sitl/cheri.px4board
+new file mode 100644
+index 0000000000..6d63b0c1be
+--- /dev/null
++++ b/boards/px4/sitl/cheri.px4board
+@@ -0,0 +1,9 @@
++# CHERI purecap (Morello) SITL board: delta merged on top of default.px4board.
++# Mirrors upstream test.px4board (the config upstream's SITL harness runs on).
++CONFIG_BOARD_NOLOCKSTEP=y
++CONFIG_DRIVERS_DISTANCE_SENSOR_LIGHTWARE_LASER_SERIAL=y
++# Not used by any test; need non-purecap external stacks (Micro-XRCE-DDS, Gazebo).
++CONFIG_MODULES_UXRCE_DDS_CLIENT=n
++CONFIG_MODULES_SIMULATION_GZ_MSGS=n
++CONFIG_MODULES_SIMULATION_GZ_BRIDGE=n
++CONFIG_MODULES_SIMULATION_GZ_PLUGINS=n
+diff --git a/boards/px4/sitl/src/CMakeLists.txt b/boards/px4/sitl/src/CMakeLists.txt
+index 294f9868a4..ee645bb168 100644
+--- a/boards/px4/sitl/src/CMakeLists.txt
++++ b/boards/px4/sitl/src/CMakeLists.txt
+@@ -33,5 +33,7 @@
+ 
+ add_library(drivers_board
+ 	board_shutdown.cpp
++	i2c.cpp
++	spi.cpp
+ 	sitl_led.c
+ )
+diff --git a/boards/px4/sitl/src/board_config.h b/boards/px4/sitl/src/board_config.h
+index e27c3ee04f..6004a279d1 100644
+--- a/boards/px4/sitl/src/board_config.h
++++ b/boards/px4/sitl/src/board_config.h
+@@ -44,8 +44,13 @@
+ 
+ #define BOARD_HAS_POWER_CONTROL 1
+ 
++// I2C/SPI: enable the Linux i2c-dev/spidev device paths (as navio2/beaglebone do)
++// so the POSIX I2C/SPI drivers and the i2c_spi_cli bus options are built on SITL.
++#define CONFIG_I2C 1
+ #define PX4_NUMBER_I2C_BUSES 1
+ 
++#define CONFIG_SPI 1
++
+ #define BOARD_NUMBER_BRICKS     0
+ #define BOARD_HAS_CONTROL_STATUS_LEDS 1
+ #define BOARD_OVERLOAD_LED     LED_RED
+diff --git a/boards/px4/sitl/src/i2c.cpp b/boards/px4/sitl/src/i2c.cpp
+new file mode 100644
+index 0000000000..2ffa6bd7a2
+--- /dev/null
++++ b/boards/px4/sitl/src/i2c.cpp
+@@ -0,0 +1,38 @@
++/****************************************************************************
++ *
++ *   Copyright (c) 2026 PX4 Development Team. All rights reserved.
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ *
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in
++ *    the documentation and/or other materials provided with the
++ *    distribution.
++ * 3. Neither the name PX4 nor the names of its contributors may be
++ *    used to endorse or promote products derived from this software
++ *    without specific prior written permission.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
++ * "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
++ * LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS
++ * FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE
++ * COPYRIGHT OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT,
++ * INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING,
++ * BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS
++ * OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED
++ * AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
++ * LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN
++ * ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
++ * POSSIBILITY OF SUCH DAMAGE.
++ *
++ ****************************************************************************/
++
++// SITL has no physical I2C buses. CONFIG_I2C is enabled so the Linux i2c-dev driver path
++// and the I2C bus CLI options are built; the bus table is left empty (bus == -1).
++#include <px4_arch/i2c_hw_description.h>
++
++constexpr px4_i2c_bus_t px4_i2c_buses[I2C_BUS_MAX_BUS_ITEMS] = {};
+diff --git a/boards/px4/sitl/src/spi.cpp b/boards/px4/sitl/src/spi.cpp
+new file mode 100644
+index 0000000000..67ea9089d5
+--- /dev/null
++++ b/boards/px4/sitl/src/spi.cpp
+@@ -0,0 +1,38 @@
++/****************************************************************************
++ *
++ *   Copyright (c) 2026 PX4 Development Team. All rights reserved.
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ *
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in
++ *    the documentation and/or other materials provided with the
++ *    distribution.
++ * 3. Neither the name PX4 nor the names of its contributors may be
++ *    used to endorse or promote products derived from this software
++ *    without specific prior written permission.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
++ * "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
++ * LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS
++ * FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE
++ * COPYRIGHT OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT,
++ * INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING,
++ * BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS
++ * OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED
++ * AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
++ * LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN
++ * ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
++ * POSSIBILITY OF SUCH DAMAGE.
++ *
++ ****************************************************************************/
++
++// SITL has no physical SPI buses. CONFIG_SPI is enabled so the Linux spidev driver path
++// and the SPI bus CLI options are built; the bus table is left empty (bus == -1).
++#include <px4_arch/spi_hw_description.h>
++
++constexpr px4_spi_bus_t px4_spi_buses[SPI_BUS_MAX_BUS_ITEMS] = {};
+diff --git a/platforms/common/include/px4_platform_common/posix.h b/platforms/common/include/px4_platform_common/posix.h
+index 3c3ff8ce3c..2781978b3c 100644
+--- a/platforms/common/include/px4_platform_common/posix.h
++++ b/platforms/common/include/px4_platform_common/posix.h
+@@ -117,7 +117,7 @@ __EXPORT int 		px4_open(const char *path, int flags, ...);
+ __EXPORT int 		px4_close(int fd);
+ __EXPORT ssize_t	px4_read(int fd, void *buffer, size_t buflen);
+ __EXPORT ssize_t	px4_write(int fd, const void *buffer, size_t buflen);
+-__EXPORT int		px4_ioctl(int fd, int cmd, unsigned long arg);
++__EXPORT int		px4_ioctl(int fd, int cmd, uintptr_t arg);
+ __EXPORT int		px4_poll(px4_pollfd_struct_t *fds, unsigned int nfds, int timeout);
+ __EXPORT int		px4_access(const char *pathname, int mode);
+ __EXPORT px4_task_t	px4_getpid(void);
+diff --git a/platforms/common/px4_work_queue/WorkQueue.cpp b/platforms/common/px4_work_queue/WorkQueue.cpp
+index c8aa15995b..74f7e6cd58 100644
+--- a/platforms/common/px4_work_queue/WorkQueue.cpp
++++ b/platforms/common/px4_work_queue/WorkQueue.cpp
+@@ -31,6 +31,9 @@
+  *
+  ****************************************************************************/
+ 
++#if defined(__CHERI_PURE_CAPABILITY__)
++#include <sys/prctl.h>
++#endif
+ #include <px4_platform_common/px4_work_queue/WorkQueue.hpp>
+ #include <px4_platform_common/px4_work_queue/WorkItem.hpp>
+ 
+@@ -50,6 +53,9 @@ WorkQueue::WorkQueue(const wq_config_t &config) :
+ 	// set the threads name
+ #ifdef __PX4_DARWIN
+ 	pthread_setname_np(_config.name);
++#elif defined(__CHERI_PURE_CAPABILITY__)
++	// musl purecap pthread_setname_np(self) returns EFAULT; prctl names the calling thread
++	prctl(PR_SET_NAME, _config.name);
+ #else
+ 	pthread_setname_np(pthread_self(), _config.name);
+ #endif
+diff --git a/platforms/common/uORB/uORBDeviceNode.cpp b/platforms/common/uORB/uORBDeviceNode.cpp
+index fd4ef60e63..e224e2a96d 100644
+--- a/platforms/common/uORB/uORBDeviceNode.cpp
++++ b/platforms/common/uORB/uORBDeviceNode.cpp
+@@ -209,7 +209,7 @@ uORB::DeviceNode::write(cdev::file_t *filp, const char *buffer, size_t buflen)
+ }
+ 
+ int
+-uORB::DeviceNode::ioctl(cdev::file_t *filp, int cmd, unsigned long arg)
++uORB::DeviceNode::ioctl(cdev::file_t *filp, int cmd, uintptr_t arg)
+ {
+ 	switch (cmd) {
+ 	case ORBIOCUPDATED: {
+@@ -220,7 +220,7 @@ uORB::DeviceNode::ioctl(cdev::file_t *filp, int cmd, unsigned long arg)
+ 		}
+ 
+ 	case ORBIOCSETINTERVAL:
+-		filp_to_subscription(filp)->set_interval_us(arg);
++		filp_to_subscription(filp)->set_interval_us((unsigned)arg);
+ 		return PX4_OK;
+ 
+ 	case ORBIOCGADVERTISER:
+@@ -232,7 +232,7 @@ uORB::DeviceNode::ioctl(cdev::file_t *filp, int cmd, unsigned long arg)
+ 		return PX4_OK;
+ 
+ 	case ORBIOCISADVERTISED:
+-		*(unsigned long *)arg = _advertised;
++		*(unsigned *)arg = _advertised;
+ 
+ 		return PX4_OK;
+ 
+diff --git a/platforms/common/uORB/uORBDeviceNode.hpp b/platforms/common/uORB/uORBDeviceNode.hpp
+index 527c5ddf2b..9e296ab374 100644
+--- a/platforms/common/uORB/uORBDeviceNode.hpp
++++ b/platforms/common/uORB/uORBDeviceNode.hpp
+@@ -114,7 +114,7 @@ public:
+ 	/**
+ 	 * IOCTL control for the subscriber.
+ 	 */
+-	int ioctl(cdev::file_t *filp, int cmd, unsigned long arg) override;
++	int ioctl(cdev::file_t *filp, int cmd, uintptr_t arg) override;
+ 
+ 	/**
+ 	 * Method to publish a data to this node.
+diff --git a/platforms/common/uORB/uORBManager.cpp b/platforms/common/uORB/uORBManager.cpp
+index 3fa75a3454..cf8c02401e 100644
+--- a/platforms/common/uORB/uORBManager.cpp
++++ b/platforms/common/uORB/uORBManager.cpp
+@@ -302,7 +302,7 @@ orb_advert_t uORB::Manager::orb_advertise_multi(const struct orb_metadata *meta,
+ 	/* get the advertiser handle and close the node */
+ 	orb_advert_t advertiser;
+ 
+-	int result = px4_ioctl(fd, ORBIOCGADVERTISER, (unsigned long)&advertiser);
++	int result = px4_ioctl(fd, ORBIOCGADVERTISER, (uintptr_t)&advertiser);
+ 	px4_close(fd);
+ 
+ 	if (result == PX4_ERROR) {
+@@ -397,7 +397,7 @@ int uORB::Manager::orb_check(int handle, bool *updated)
+ {
+ 	/* Set to false here so that if `px4_ioctl` fails to false. */
+ 	*updated = false;
+-	return px4_ioctl(handle, ORBIOCUPDATED, (unsigned long)(uintptr_t)updated);
++	return px4_ioctl(handle, ORBIOCUPDATED, (uintptr_t)updated);
+ }
+ 
+ int uORB::Manager::orb_set_interval(int handle, unsigned interval)
+@@ -407,7 +407,7 @@ int uORB::Manager::orb_set_interval(int handle, unsigned interval)
+ 
+ int uORB::Manager::orb_get_interval(int handle, unsigned *interval)
+ {
+-	int ret = px4_ioctl(handle, ORBIOCGETINTERVAL, (unsigned long)interval);
++	int ret = px4_ioctl(handle, ORBIOCGETINTERVAL, (uintptr_t)interval);
+ 	*interval /= 1000;
+ 	return ret;
+ }
+diff --git a/platforms/common/work_queue/work_thread.c b/platforms/common/work_queue/work_thread.c
+index 5109b6ad8a..14b29ba5e4 100644
+--- a/platforms/common/work_queue/work_thread.c
++++ b/platforms/common/work_queue/work_thread.c
+@@ -37,6 +37,9 @@
+  * Included Files
+  ****************************************************************************/
+ 
++#if defined(__CHERI_PURE_CAPABILITY__)
++#include <sys/prctl.h>
++#endif
+ #include <px4_platform_common/px4_config.h>
+ #include <px4_platform_common/defines.h>
+ #include <px4_platform_common/log.h>
+@@ -321,6 +324,8 @@ int work_usrthread(int argc, char *argv[])
+ 	// set the threads name
+ #ifdef __PX4_DARWIN
+ 	rv = pthread_setname_np("USR");
++#elif defined(__CHERI_PURE_CAPABILITY__)
++	rv = prctl(PR_SET_NAME, "USR");
+ #else
+ 	rv = pthread_setname_np(pthread_self(), "USR");
+ #endif
+diff --git a/platforms/posix/src/px4/common/px4_daemon/server.cpp b/platforms/posix/src/px4/common/px4_daemon/server.cpp
+index c26b364457..14fa415e9b 100644
+--- a/platforms/posix/src/px4/common/px4_daemon/server.cpp
++++ b/platforms/posix/src/px4/common/px4_daemon/server.cpp
+@@ -151,10 +151,34 @@ Server::_server_main()
+ 
+ 		if (n_ready < 0) {
+ 			// Reboot command causes System Interrupt to stop poll(). This is not an error
+-			if (errno != EINTR) {
+-				PX4_ERR("poll() failed: %s", strerror(errno));
+-				break;
++			if (errno == EINTR) {
++				continue;
+ 			}
++
++#ifdef __CHERI_PURE_CAPABILITY__
++
++			// AP51: Morello kernel poll() EFAULT on valid capability under
++			// concurrent-signal syscall restart.  Validate the pollfd array
++			// capability and retry like EINTR when it is provably sound.
++			if (errno == EFAULT) {
++				void  *p    = (void *)poll_fds.data();
++				size_t need = poll_fds.size() * sizeof(pollfd);
++				size_t base = __builtin_cheri_base_get(p);
++				size_t addr = __builtin_cheri_address_get(p);
++				size_t len  = __builtin_cheri_length_get(p);
++
++				if (__builtin_cheri_tag_get(p) &&
++				    addr >= base && (addr + need) <= (base + len) &&
++				    (__builtin_cheri_perms_get(p) & __CHERI_CAP_PERMISSION_PERMIT_LOAD__)) {
++					// Capability validates — kernel restart artifact, retry
++					continue;
++				}
++			}
++
++#endif // __CHERI_PURE_CAPABILITY__
++
++			PX4_ERR("poll() failed: %s", strerror(errno));
++			break;
+ 		}
+ 
+ 		_lock();
+diff --git a/platforms/posix/src/px4/common/px4_posix_impl.cpp b/platforms/posix/src/px4/common/px4_posix_impl.cpp
+index 31c1bb125c..4b29862dd4 100644
+--- a/platforms/posix/src/px4/common/px4_posix_impl.cpp
++++ b/platforms/posix/src/px4/common/px4_posix_impl.cpp
+@@ -46,6 +46,7 @@
+ #include <signal.h>
+ #include <errno.h>
+ #include <unistd.h>
++#include <sys/prctl.h>
+ #include <parameters/param.h>
+ #include "hrt_work.h"
+ #include <drivers/drv_hrt.h>
+@@ -91,6 +92,8 @@ void init(int argc, char *argv[], const char *app_name)
+ 	// set the threads name
+ #ifdef __PX4_DARWIN
+ 	(void)pthread_setname_np(app_name);
++#elif defined(__CHERI_PURE_CAPABILITY__)
++	(void)prctl(PR_SET_NAME, app_name);
+ #else
+ 	(void)pthread_setname_np(pthread_self(), app_name);
+ #endif
+diff --git a/platforms/posix/src/px4/common/px4_sem.cpp b/platforms/posix/src/px4/common/px4_sem.cpp
+index fd43ae0e85..30fcc6fd58 100644
+--- a/platforms/posix/src/px4/common/px4_sem.cpp
++++ b/platforms/posix/src/px4/common/px4_sem.cpp
+@@ -45,6 +45,7 @@
+ #include <stdio.h>
+ #include <pthread.h>
+ #include <errno.h>
++#include <sys/prctl.h>
+ 
+ #if (defined(__PX4_DARWIN) || defined(__PX4_CYGWIN) || defined(__PX4_POSIX)) && !defined(__PX4_QURT)
+ 
+@@ -147,7 +148,11 @@ int px4_sem_timedwait(px4_sem_t *s, const struct timespec *abstime)
+ 		setbuf(stderr, nullptr);
+ 		const unsigned NAMELEN = 32;
+ 		char thread_name[NAMELEN] = {};
++#if defined(__CHERI_PURE_CAPABILITY__)
++		(void)prctl(PR_GET_NAME, thread_name);
++#else
+ 		(void)pthread_getname_np(pthread_self(), thread_name, NAMELEN);
++#endif
+ 		PX4_WARN("%s: px4_sem_timedwait failure: ret: %d", thread_name, ret);
+ 	}
+ 
+diff --git a/platforms/posix/src/px4/common/tasks.cpp b/platforms/posix/src/px4/common/tasks.cpp
+index 1d1e70569b..3842008426 100644
+--- a/platforms/posix/src/px4/common/tasks.cpp
++++ b/platforms/posix/src/px4/common/tasks.cpp
+@@ -50,6 +50,7 @@
+ #include <string.h>
+ #include <pthread.h>
+ #include <limits.h>
++#include <sys/prctl.h>
+ 
+ #include <sys/stat.h>
+ #include <sys/types.h>
+@@ -87,6 +88,8 @@ static void *entry_adapter(void *ptr)
+ 	// set the threads name
+ #ifdef __PX4_DARWIN
+ 	int rv = pthread_setname_np(data->name);
++#elif defined(__CHERI_PURE_CAPABILITY__)
++	int rv = prctl(PR_SET_NAME, data->name);
+ #else
+ 	int rv = pthread_setname_np(pthread_self(), data->name);
+ #endif
+@@ -330,7 +333,7 @@ void px4_task_exit(int ret)
+ 
+ 	pthread_mutex_unlock(&task_mutex);
+ 
+-	pthread_exit((void *)(unsigned long)ret);
++	pthread_exit((void *)(uintptr_t)ret);
+ }
+ 
+ int px4_task_kill(px4_task_t id, int sig)
+@@ -363,7 +366,7 @@ void px4_show_tasks()
+ 
+ 	for (idx = 0; idx < PX4_MAX_TASKS; idx++) {
+ 		if (taskmap[idx].isused) {
+-			PX4_INFO("   %-10s %lu", taskmap[idx].name.c_str(), (unsigned long)taskmap[idx].pid);
++			PX4_INFO("   %-10s %lu", taskmap[idx].name.c_str(), (unsigned long)(uintptr_t)taskmap[idx].pid);
+ 			count++;
+ 		}
+ 	}
+@@ -431,6 +434,8 @@ int px4_prctl(int option, const char *arg2, px4_task_t pid)
+ 		// set the threads name
+ #ifdef __PX4_DARWIN
+ 		rv = pthread_setname_np(arg2);
++#elif defined(__CHERI_PURE_CAPABILITY__)
++		rv = prctl(PR_SET_NAME, arg2);
+ #else
+ 		rv = pthread_setname_np(pthread_self(), arg2);
+ #endif
+diff --git a/src/drivers/px4io/px4io.cpp b/src/drivers/px4io/px4io.cpp
+index 0f53b54157..21b591420a 100644
+--- a/src/drivers/px4io/px4io.cpp
++++ b/src/drivers/px4io/px4io.cpp
+@@ -128,7 +128,7 @@ public:
+ 	 * @param[in] cmd the IOCTL command
+ 	 * @param[in] the IOCTL command parameter (optional)
+ 	 */
+-	int		ioctl(file *filp, int cmd, unsigned long arg) override;
++	int		ioctl(file *filp, int cmd, uintptr_t arg) override;
+ 
+ 	/**
+ 	 * Print IO status.
+@@ -1303,7 +1303,7 @@ int PX4IO::print_status()
+ 	return 0;
+ }
+ 
+-int PX4IO::ioctl(file *filep, int cmd, unsigned long arg)
++int PX4IO::ioctl(file *filep, int cmd, uintptr_t arg)
+ {
+ 	SmartLock lock_guard(_lock);
+ 	int ret = OK;
+diff --git a/src/drivers/telemetry/iridiumsbd/IridiumSBD.cpp b/src/drivers/telemetry/iridiumsbd/IridiumSBD.cpp
+index 1ee9d2c627..14b3954c0c 100644
+--- a/src/drivers/telemetry/iridiumsbd/IridiumSBD.cpp
++++ b/src/drivers/telemetry/iridiumsbd/IridiumSBD.cpp
+@@ -257,7 +257,7 @@ void IridiumSBD::test(int argc, char *argv[])
+ 	schedule_test();
+ }
+ 
+-int IridiumSBD::ioctl(struct file *filp, int cmd, unsigned long arg)
++int IridiumSBD::ioctl(struct file *filp, int cmd, uintptr_t arg)
+ {
+ 	switch (cmd) {
+ 	case FIONREAD: {
+diff --git a/src/drivers/telemetry/iridiumsbd/IridiumSBD.h b/src/drivers/telemetry/iridiumsbd/IridiumSBD.h
+index 897201cf71..9755dc9721 100644
+--- a/src/drivers/telemetry/iridiumsbd/IridiumSBD.h
++++ b/src/drivers/telemetry/iridiumsbd/IridiumSBD.h
+@@ -134,7 +134,7 @@ public:
+ 	/*
+ 	 * Passes everything to CDev
+ 	 */
+-	int ioctl(struct file *filp, int cmd, unsigned long arg);
++	int ioctl(struct file *filp, int cmd, uintptr_t arg);
+ 
+ 	static bool can_stop() { return !get_instance()->_cdev_used.load(); }
+ 
+diff --git a/src/lib/cdev/CDev.hpp b/src/lib/cdev/CDev.hpp
+index 071ae618fe..0e8b1a05a2 100644
+--- a/src/lib/cdev/CDev.hpp
++++ b/src/lib/cdev/CDev.hpp
+@@ -146,7 +146,7 @@ public:
+ 	 * @param arg		The ioctl argument value.
+ 	 * @return		OK on success, or -errno otherwise.
+ 	 */
+-	virtual int	ioctl(file_t *filep, int cmd, unsigned long arg) { return -ENOTTY; };
++	virtual int	ioctl(file_t *filep, int cmd, uintptr_t arg) { return -ENOTTY; };
+ 
+ 	/**
+ 	 * Perform a poll setup/teardown operation.
+diff --git a/src/lib/cdev/posix/cdev_platform.cpp b/src/lib/cdev/posix/cdev_platform.cpp
+index 0a977a1bba..1ff9444a90 100644
+--- a/src/lib/cdev/posix/cdev_platform.cpp
++++ b/src/lib/cdev/posix/cdev_platform.cpp
+@@ -32,6 +32,9 @@
+  *
+  ****************************************************************************/
+ 
++#if defined(__CHERI_PURE_CAPABILITY__)
++#include <sys/prctl.h>
++#endif
+ #include "cdev_platform.hpp"
+ 
+ #include "../CDev.hpp"
+@@ -220,7 +223,12 @@ extern "C" {
+ 
+ 				PX4_WARN("%s: exceeded maximum number of file descriptors, accessing %s", thread_name, path);
+ #ifndef __PX4_QURT
++#if defined(__CHERI_PURE_CAPABILITY__)
++				// musl purecap pthread_getname_np(self) returns EFAULT; prctl reads the calling thread's name
++				int nret = prctl(PR_GET_NAME, thread_name);
++#else
+ 				int nret = pthread_getname_np(pthread_self(), thread_name, NAMELEN);
++#endif
+ 
+ 				if (nret || thread_name[0] == 0) {
+ 					PX4_WARN("failed getting thread name");
+@@ -312,7 +320,7 @@ extern "C" {
+ 		return ret;
+ 	}
+ 
+-	int px4_ioctl(int fd, int cmd, unsigned long arg)
++	int px4_ioctl(int fd, int cmd, uintptr_t arg)
+ 	{
+ 		PX4_DEBUG("px4_ioctl fd = %d", fd);
+ 		int ret = 0;
+@@ -344,7 +352,12 @@ extern "C" {
+ 		char thread_name[NAMELEN] {};
+ 
+ #ifndef __PX4_QURT
++#if defined(__CHERI_PURE_CAPABILITY__)
++		// musl purecap pthread_getname_np(self) returns EFAULT; prctl reads the calling thread's name
++		int nret = prctl(PR_GET_NAME, thread_name);
++#else
+ 		int nret = pthread_getname_np(pthread_self(), thread_name, NAMELEN);
++#endif
+ 
+ 		if (nret || thread_name[0] == 0) {
+ 			PX4_WARN("failed getting thread name");
+diff --git a/src/lib/drivers/device/CDev.hpp b/src/lib/drivers/device/CDev.hpp
+index 91dd8f1cf7..7d09fe2218 100644
+--- a/src/lib/drivers/device/CDev.hpp
++++ b/src/lib/drivers/device/CDev.hpp
+@@ -80,7 +80,7 @@ public:
+ 	 * @param arg		The ioctl argument value.
+ 	 * @return		OK on success, or -errno otherwise.
+ 	 */
+-	virtual int	ioctl(file_t *filep, int cmd, unsigned long arg) { return -ENOTTY; }
++	virtual int	ioctl(file_t *filep, int cmd, uintptr_t arg) { return -ENOTTY; }
+ 
+ };
+ 
+diff --git a/src/lib/drivers/device/posix/I2C.cpp b/src/lib/drivers/device/posix/I2C.cpp
+index 6b6df13d66..73ab57e367 100644
+--- a/src/lib/drivers/device/posix/I2C.cpp
++++ b/src/lib/drivers/device/posix/I2C.cpp
+@@ -163,7 +163,7 @@ I2C::transfer(const uint8_t *send, const unsigned send_len, uint8_t *recv, const
+ 		packets.msgs  = msgv;
+ 		packets.nmsgs = msgs;
+ 
+-		int ret_ioctl = ::ioctl(_fd, I2C_RDWR, (unsigned long)&packets);
++		int ret_ioctl = ::ioctl(_fd, I2C_RDWR, &packets);
+ 
+ 		if (ret_ioctl == -1) {
+ 			DEVICE_DEBUG("I2C transfer failed");
+diff --git a/src/lib/drivers/led/led.cpp b/src/lib/drivers/led/led.cpp
+index e472e859e3..afbdc11565 100644
+--- a/src/lib/drivers/led/led.cpp
++++ b/src/lib/drivers/led/led.cpp
+@@ -64,7 +64,7 @@ public:
+ 	~LED() override = default;
+ 
+ 	int	init() override;
+-	int	ioctl(cdev::file_t *filp, int cmd, unsigned long arg) override;
++	int	ioctl(cdev::file_t *filp, int cmd, uintptr_t arg) override;
+ };
+ 
+ LED::LED() : CDev(LED0_DEVICE_PATH)
+@@ -86,7 +86,7 @@ LED::init()
+ }
+ 
+ int
+-LED::ioctl(cdev::file_t *filp, int cmd, unsigned long arg)
++LED::ioctl(cdev::file_t *filp, int cmd, uintptr_t arg)
+ {
+ 	int result = OK;
+ 
+diff --git a/src/lib/rc/sbus.cpp b/src/lib/rc/sbus.cpp
+index 8dfee6bb57..e13ccf3237 100644
+--- a/src/lib/rc/sbus.cpp
++++ b/src/lib/rc/sbus.cpp
+@@ -59,6 +59,12 @@ using namespace time_literals;
+ #if defined(__PX4_LINUX)
+ #include <sys/ioctl.h>
+ #include <asm-generic/termbits.h>
++// musl's <sys/ioctl.h> does not pull in the kernel's asm/ioctls.h, so the
++// termios2 ioctls used for the non-standard SBUS baud rate are missing.
++#if !defined(TCGETS2)
++#define TCGETS2 _IOR('T', 0x2A, struct termios2)
++#define TCSETS2 _IOW('T', 0x2B, struct termios2)
++#endif
+ #else
+ #include <termios.h>
+ #endif
+diff --git a/src/modules/gyro_fft/CMakeLists.txt b/src/modules/gyro_fft/CMakeLists.txt
+index 9bf6832ed4..71aea4b794 100644
+--- a/src/modules/gyro_fft/CMakeLists.txt
++++ b/src/modules/gyro_fft/CMakeLists.txt
+@@ -39,7 +39,9 @@ if(${PX4_PLATFORM} MATCHES "NuttX")
+ endif()
+ 
+ # Disable 32-bit assembly warnings on apple silicon. Triggered by unused code only.
+-if(${PX4_PLATFORM} MATCHES "posix" AND APPLE AND ${CMAKE_HOST_SYSTEM_PROCESSOR} MATCHES "arm64")
++# AArch64 hosts (Apple arm64, Linux aarch64 incl. Morello purecap): the unused Cortex-M
++# CMSIS core intrinsics in cmsis_gcc.h bind 32-bit values to 64-bit "r" operands.
++if(${PX4_PLATFORM} MATCHES "posix" AND ((APPLE AND ${CMAKE_HOST_SYSTEM_PROCESSOR} MATCHES "arm64") OR ${CMAKE_SYSTEM_PROCESSOR} MATCHES "aarch64"))
+ 	add_compile_options(-Wno-asm-operand-widths)
+ endif()
+ 
+diff --git a/src/modules/mavlink/mavlink_shell.cpp b/src/modules/mavlink/mavlink_shell.cpp
+index 723c535781..ca38a83405 100644
+--- a/src/modules/mavlink/mavlink_shell.cpp
++++ b/src/modules/mavlink/mavlink_shell.cpp
+@@ -226,7 +226,7 @@ size_t MavlinkShell::available()
+ {
+ 	int ret = 0;
+ 
+-	if (ioctl(_from_shell_fd, FIONREAD, (unsigned long)&ret) == OK) {
++	if (ioctl(_from_shell_fd, FIONREAD, &ret) == OK) {
+ 		return ret;
+ 	}
+ 
+diff --git a/src/modules/simulation/simulator_mavlink/SimulatorMavlink.cpp b/src/modules/simulation/simulator_mavlink/SimulatorMavlink.cpp
+index 342cfcd4e7..3572d97a21 100644
+--- a/src/modules/simulation/simulator_mavlink/SimulatorMavlink.cpp
++++ b/src/modules/simulation/simulator_mavlink/SimulatorMavlink.cpp
+@@ -33,6 +33,9 @@
+  *
+  ****************************************************************************/
+ 
++#if defined(__CHERI_PURE_CAPABILITY__)
++#include <sys/prctl.h>
++#endif
+ #include "SimulatorMavlink.hpp"
+ 
+ #include <px4_platform_common/log.h>
+@@ -1020,6 +1023,8 @@ void SimulatorMavlink::send()
+ {
+ #ifdef __PX4_DARWIN
+ 	pthread_setname_np("sim_send");
++#elif defined(__CHERI_PURE_CAPABILITY__)
++	prctl(PR_SET_NAME, "sim_send");
+ #else
+ 	pthread_setname_np(pthread_self(), "sim_send");
+ #endif
+@@ -1095,6 +1100,8 @@ void SimulatorMavlink::run()
+ {
+ #ifdef __PX4_DARWIN
+ 	pthread_setname_np("sim_rcv");
++#elif defined(__CHERI_PURE_CAPABILITY__)
++	prctl(PR_SET_NAME, "sim_rcv");
+ #else
+ 	pthread_setname_np(pthread_self(), "sim_rcv");
+ #endif

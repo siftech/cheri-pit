@@ -1,0 +1,831 @@
+diff --git a/Tools/ardupilotwaf/ardupilotwaf.py b/Tools/ardupilotwaf/ardupilotwaf.py
+index 1d3ca9ccf3..c52909a270 100644
+--- a/Tools/ardupilotwaf/ardupilotwaf.py
++++ b/Tools/ardupilotwaf/ardupilotwaf.py
+@@ -405,9 +405,20 @@ def ap_program(bld,
+ 
+     tg.env.vehicle_binary = vehicle_binary
+ 
++    # Morello purecap (dynamic): export the vehicle's dynamic symbols so AP_Module's
++    # dlopen'd .so modules can resolve against the main binary. Applied to VEHICLE
++    # binaries only -- on the gtest unit-test executables -rdynamic (--export-dynamic)
++    # defeats -Wl,--gc-sections, retaining the unreferenced GCS_MAVLINK_Parameters /
++    # RC_Channels constructors whose per-vehicle var_info tables are undefined in a test
++    # context, which breaks the test link. (Assignment, not +=, so this stays per-target.)
++    if vehicle_binary and bld.env.BOARD == 'morello':
++        tg.env.LINKFLAGS = tg.env.LINKFLAGS + ['-rdynamic']
++
+     if 'use' in kw and bld.env.STATIC_LINKING:
+         # ensure we link against vehicle library
+-        tg.env.STLIB += [kw['use']]
++        # Only add actual library names, not waf use-targets (e.g. 'GTEST').
++        # Waf use-targets are resolved separately through the 'use' mechanism.
++        tg.env.STLIB += [u for u in Utils.to_list(kw['use']) if not u.isupper()]
+ 
+     for group in program_groups:
+         _grouped_programs.setdefault(group, {}).update({tg.name : tg})
+diff --git a/Tools/ardupilotwaf/boards.py b/Tools/ardupilotwaf/boards.py
+index c1937bf004..a7de872f5d 100644
+--- a/Tools/ardupilotwaf/boards.py
++++ b/Tools/ardupilotwaf/boards.py
+@@ -1779,3 +1779,149 @@ class QURT(Board):
+         # get name of class
+         return self.__class__.__name__
+     
++
++class morello(SITL_static):
++    toolchain = 'custom'
++
++    def __init__(self):
++        super(morello, self).__init__()
++        self.with_can = False
++
++    def configure_toolchain(self, cfg):
++        """Set up Morello CHERI purecap toolchain, bypassing waf's native detection."""
++        cfg.env.CXX_NAME = 'clang'
++        cfg.env.CC_NAME = 'clang'
++        cfg.env.CC_VERSION = ('14', '0', '0')
++        cfg.env.COMPILER_CC = '/morello/llvm/bin/clang'
++        cfg.env.COMPILER_CXX = '/morello/llvm/bin/clang++'
++        cfg.env.CC = ['/morello/llvm/bin/clang']
++        cfg.env.CXX = ['/morello/llvm/bin/clang++']
++        cfg.env.LINK_CXX = '/morello/llvm/bin/clang++'
++        cfg.env.LINK_CC = '/morello/llvm/bin/clang'
++        cfg.env.AR = '/morello/llvm/bin/llvm-ar'
++        cfg.env.ARFLAGS = 'rcs'
++
++        cfg.env.CXX_TGT_F = ['-c', '-o']
++        cfg.env.CC_TGT_F = ['-c', '-o']
++        cfg.env.CCLNK_SRC_F = []
++        cfg.env.CXXLNK_SRC_F = []
++        cfg.env.CXXLNK_TGT_F = ['-o']
++        cfg.env.CCLNK_TGT_F = ['-o']
++        cfg.env.CPPPATH_ST = '-I%s'
++        cfg.env.DEFINES_ST = '-D%s'
++        cfg.env.cxxstlib_PATTERN = 'lib%s.a'
++        cfg.env.cstlib_PATTERN = 'lib%s.a'
++        cfg.env.LIBPATH_ST = '-L%s'
++        cfg.env.LIB_ST = '-l%s'
++        cfg.env.SHLIB_MARKER = ''
++        cfg.env.STLIBPATH_ST = '-L%s'
++        cfg.env.STLIB_MARKER = ''
++        cfg.env.STLIB_ST = '-l%s'
++
++        purecap_flags = [
++            '--target=aarch64-linux-musl_purecap',
++            '-march=morello',
++            '-mabi=purecap',
++            '--sysroot=/morello/musl',
++            '-rtlib=compiler-rt',
++        ]
++        cheri_warn_flags = [
++            '-Wcheri',
++            '-Wcheri-capability-misuse',
++            '-Wcheri-provenance',
++        ]
++
++        cfg.env.CFLAGS += purecap_flags + cheri_warn_flags
++        cfg.env.CXXFLAGS += purecap_flags + cheri_warn_flags
++        cfg.env.LINKFLAGS += ['-fuse-ld=lld'] + purecap_flags
++
++    def configure_env(self, cfg, env):
++        super(morello, self).configure_env(cfg, env)
++
++        # Remove malloc wrapper -- __wrap_malloc from c++.cpp is not linked
++        # into the final binary for purecap builds, causing operator new to
++        # return the allocation SIZE instead of a pointer (CHERITAG 0xa crash).
++        # CHERI capabilities already prevent use of uninitialized pointer memory.
++        try:
++            env.LINKFLAGS.remove('-Wl,--wrap,malloc')
++        except ValueError:
++            pass
++
++        # DYNAMIC linking for purecap (user decision 2026-11-12). Static musl has
++        # no dynamic loader, so dlopen() always returns NULL -> AP_Module cannot
++        # work under -static. Switching the morello board to dynamic linking makes
++        # dlopen real. STATIC_LINKING=False also keeps the static_linking waf
++        # feature (which rewrites env.LIB -> env.STLIB and injects '-static') OFF,
++        # so the normal dynamic link rule applies: AP archives via STLIB (from the
++        # 'use' graph) come BEFORE env.LDFLAGS, preserving the operator-new order
++        # below.
++        cfg.env.STATIC_LINKING = False
++
++        # Enable AP_Module (dlopen/dlsym): drop the previous forced
++        # -DAP_MODULE_SUPPORTED=0. AP_MODULE_SUPPORTED is derived from HAVE_LIBDL
++        # (AP_HAL_Boards.h), so probe libdl here now that linking is dynamic
++        # (check_libdl short-circuits under STATIC_LINKING). This defines
++        # HAVE_LIBDL and appends the dl lib.
++        cfg.check_libdl(env)
++
++        # Enable networking via the SITL host-socket backend (AP_NETWORKING_BACKEND_SITL,
++        # host BSD sockets). AP_NETWORKING_NEED_LWIP is false for this backend, so no
++        # lwip sources are built (AP_Networking/wscript gives morello only the
++        # lwipopts.h include path). The AP_Networking_Config.h header forces
++        # AP_NETWORKING_ENABLED=0 under clang-on-linux, so define it explicitly.
++        env.CXXFLAGS += ['-DAP_NETWORKING_ENABLED=1']
++        env.CFLAGS += ['-DAP_NETWORKING_ENABLED=1']
++
++        # Relax -Werror for initial CHERI port (need to see all warnings)
++        env.CXXFLAGS += ['-Wno-error']
++        env.CFLAGS += ['-Wno-error']
++
++        # Downgrade -Werror=cast-align to warning-only for CHERI purecap.
++        # cast-align is a general alignment warning, NOT a CHERI warning.
++        # Many AP_Param byte-offset casts are properly aligned at runtime
++        # but the compiler cannot prove it from char* base pointers.
++        env.CXXFLAGS += ['-Wno-error=cast-align']
++        env.CFLAGS += ['-Wno-error=cast-align']
++
++        # Work around Morello libc++ ODR bug: __uintcap_t template specializations
++        # in <bit> emit strong symbols in every TU (missing inline keyword).
++        env.LINKFLAGS += ['-Wl,--allow-multiple-definition']
++
++        # C++ runtime for the DYNAMIC purecap link, emitted via env.LDFLAGS, which the
++        # waf link rule places at the VERY END of the command (after ${STLIB_ST:STLIB}
++        # and ${LIB_ST:LIB}). That ordering is required so AP_Common's strong, zeroing
++        # operator new (c++.cpp -> calloc, in the AP_Common archive pulled via the -u
++        # below) is the definition kept, instead of libc++abi's weak NON-zeroing one;
++        # putting the runtime in LINKFLAGS would scan -lc++abi BEFORE the AP archives and
++        # (with --allow-multiple-definition) its operator new would win -- re-introducing
++        # the AP43 uninitialised-pointer faults.
++        #
++        # libc++ MUST be dynamic (purecap libc++.so.1 lives only in the sysroot) but
++        # libc++abi + libunwind MUST be static: the Morello toolchain has a C++ exception
++        # defect that crashes when the unwinder/ABI are shared AND when the binary is fully
++        # static; the only exception-safe config is static libc++abi+libunwind with dynamic
++        # libc++ (guide: Compiler and Flags). -Wl,-rpath,/morello/musl/lib lets the musl
++        # loader find libc++.so.1 at startup. -ldl for dlopen/dlsym (musl provides them in
++        # libc; libdl is a stub). These apply to EVERY link (vehicles, tests, examples).
++        #
++        # NOTE: -rdynamic is NOT here. It is added per VEHICLE binary only, in ardupilotwaf.py
++        # ap_program(), because --export-dynamic defeats -Wl,--gc-sections on the gtest unit
++        # tests: it would retain the otherwise-dead GCS_MAVLINK_Parameters/RC_Channels ctors
++        # whose per-vehicle var_info tables are undefined in a test context, breaking the test
++        # link. Vehicles need it so dlopen'd AP_Module .so's can resolve symbols from the main
++        # binary.
++        env.LDFLAGS += [
++            '-Wl,-rpath,/morello/musl/lib',
++            '-lc++',
++            '-Wl,-Bstatic,-lc++abi,-lunwind,-Bdynamic',
++            '-ldl',
++        ]
++
++        # Force-include AP_Common's zeroing operator new (c++.cpp -> calloc). ArduPilot relies
++        # on `new` returning zeroed memory; without this the linker leaves c++.o out (its
++        # operator new is otherwise satisfied by libc++abi's NON-zeroing malloc-based one) and
++        # every class with an uninitialised pointer member that is later deref'd/freed faults
++        # on CHERI (AP43). -u on the nothrow variant (NEW_NOTHROW) pulls c++.o, which brings all
++        # four operator new/new[] variants; c++.o's __wrap_malloc is #ifdef'd out under purecap
++        # so the TU has no dangling __real_malloc and links cleanly.
++        env.LINKFLAGS += ['-Wl,-u,_ZnwmRKSt9nothrow_t']
+diff --git a/libraries/AP_Common/AP_FWVersion.h b/libraries/AP_Common/AP_FWVersion.h
+index 95a7eb50d1..3f1058f2cb 100644
+--- a/libraries/AP_Common/AP_FWVersion.h
++++ b/libraries/AP_Common/AP_FWVersion.h
+@@ -4,7 +4,11 @@
+ #include <AP_Common/AP_Common.h>
+ #include <AP_HAL/AP_HAL_Boards.h>
+ 
++#if defined(__CHERI_PURE_CAPABILITY__)
++class AP_FWVersion {
++#else
+ class PACKED AP_FWVersion {
++#endif
+ 
+ public:
+     /**
+diff --git a/libraries/AP_Common/c++.cpp b/libraries/AP_Common/c++.cpp
+index bb6ed4638d..08326726aa 100644
+--- a/libraries/AP_Common/c++.cpp
++++ b/libraries/AP_Common/c++.cpp
+@@ -131,7 +131,15 @@ __attribute__((constructor(101))) static void hack_in_malloc() {
+     }
+ }
+ 
+-#elif CONFIG_HAL_BOARD != HAL_BOARD_CHIBIOS && CONFIG_HAL_BOARD != HAL_BOARD_QURT
++// On CHERI purecap the morello board drops -Wl,--wrap,malloc (see boards.py), so there is
++// no __real_malloc for __wrap_malloc to call. Compiling __wrap_malloc here would leave c++.o
++// with an UNRESOLVED __real_malloc, which keeps the whole translation unit (and with it the
++// zeroing operator new below, via calloc) OUT of the vehicle link -- so libc++abi's NON-zeroing
++// operator new is used and ArduPilot's "new always zeroes" invariant silently breaks (AP43:
++// uninitialised pointer members -> SEGV_CPERR in free()/on garbage `this`). Exclude the wrapper
++// under purecap so c++.o links cleanly and our zeroing operator new is the one used (boards.py
++// force-includes it with -Wl,-u).
++#elif CONFIG_HAL_BOARD != HAL_BOARD_CHIBIOS && CONFIG_HAL_BOARD != HAL_BOARD_QURT && !defined(__CHERI_PURE_CAPABILITY__)
+ /*
+   wrapper around malloc to ensure all memory is initialised as zero
+   ChibiOS and QURT have their own wrappers
+diff --git a/libraries/AP_Common/tests/test_cpp.cpp b/libraries/AP_Common/tests/test_cpp.cpp
+index 5374814fe6..4235ec4445 100644
+--- a/libraries/AP_Common/tests/test_cpp.cpp
++++ b/libraries/AP_Common/tests/test_cpp.cpp
+@@ -13,18 +13,18 @@ TEST(AP_Common, TEST_CPP)
+ {
+     DummyDummy * test_new = NEW_NOTHROW DummyDummy[1];
+     EXPECT_FALSE(test_new == nullptr);
+-    EXPECT_TRUE(sizeof(test_new) == 8);
++    EXPECT_TRUE(sizeof(test_new) == sizeof(void*));
+     EXPECT_FLOAT_EQ(test_new->count, 1);
+     EXPECT_FLOAT_EQ(test_new->d, 42.0);
+ 
+     DummyDummy * test_d = (DummyDummy*) ::operator new (sizeof(DummyDummy));
+     EXPECT_FALSE(test_d == nullptr);
+-    EXPECT_TRUE(sizeof(test_d) == 8);
++    EXPECT_TRUE(sizeof(test_d) == sizeof(void*));
+     EXPECT_EQ(test_d->count, 0);  // constructor isn't called
+     EXPECT_FLOAT_EQ(test_d->d, 0.0);
+ 
+     DummyDummy * test_d2 = NEW_NOTHROW DummyDummy;
+-    EXPECT_TRUE(sizeof(test_d2) == 8);
++    EXPECT_TRUE(sizeof(test_d2) == sizeof(void*));
+     EXPECT_EQ(test_d2->count, 1);
+     EXPECT_FLOAT_EQ(test_d2->d, 42.0);
+ 
+diff --git a/libraries/AP_Common/tests/test_expandingstring.cpp b/libraries/AP_Common/tests/test_expandingstring.cpp
+index 6b8451305b..b81d51a7b4 100644
+--- a/libraries/AP_Common/tests/test_expandingstring.cpp
++++ b/libraries/AP_Common/tests/test_expandingstring.cpp
+@@ -18,6 +18,7 @@ TEST(ExpandingString, Tests)
+     test_string = NEW_NOTHROW ExpandingString();
+     char long_string[2048];
+     std::fill(std::begin(long_string),std::end(long_string),'a');
++    long_string[sizeof(long_string) - 1] = '\0';  // null-terminate: %s on non-terminated string is UB
+     test_string->printf("%s", long_string);
+ }
+ 
+diff --git a/libraries/AP_Common/tests/test_nmea_vaprint.cpp b/libraries/AP_Common/tests/test_nmea_vaprint.cpp
+index cc4a63dbba..75947589bf 100644
+--- a/libraries/AP_Common/tests/test_nmea_vaprint.cpp
++++ b/libraries/AP_Common/tests/test_nmea_vaprint.cpp
+@@ -5,13 +5,39 @@
+ const AP_HAL::HAL& hal = AP_HAL::get_HAL();
+ static uint32_t count = 0;
+ 
++// Under static musl, both calloc() and operator new ultimately route through
++// malloc(). Because this test interposes malloc() as a strong symbol, the
++// upstream `return calloc(size, 1);` recurses infinitely, and even calling the
++// real musl calloc() faults: musl's calloc() calls malloc() (ours) then probes
++// __malloc_allzerop()->mallocmap_find(), which dereferences a NULL capability
++// for a pointer that is not in musl's allocator map (SEGV_CPERR). glibc's
++// calloc does not call the public malloc symbol, which is why the upstream hack
++// works on the native/glibc oracle but not under purecap/musl. Back malloc()
++// AND calloc() with a static, 16-byte-aligned, zero-initialised bump arena so
++// no libc allocator is re-entered; free() is a no-op. The failure-injection
++// semantics (return nullptr when count==1) are preserved exactly.
++alignas(16) static uint8_t test_arena[32u << 20];
++static size_t  test_arena_off = 0;
++
+ void *malloc(size_t size) {
+     if (count == 1) {
+         return nullptr;
+     }
+-    return calloc(size, 1);
++    size = (size + 15u) & ~(size_t)15u;
++    if (test_arena_off + size > sizeof(test_arena)) {
++        return nullptr;
++    }
++    void *p = &test_arena[test_arena_off];  // zero-initialised (static storage)
++    test_arena_off += size;
++    return p;
+ }
+ 
++void *calloc(size_t nmemb, size_t size) {
++    return malloc(nmemb * size);  // arena memory is already zero-initialised
++}
++
++void free(void *) { }  // arena allocator: individual frees are no-ops
++
+ // THAT IS UGLY HACK BUT IT WORKS ... it is just used to make print_vprintf return negative value.
+ class BufferPrinter : public AP_HAL::BetterStream {
+ public:
+diff --git a/libraries/AP_HAL/Device.h b/libraries/AP_HAL/Device.h
+index 74d2c910a0..9f868bd1b9 100644
+--- a/libraries/AP_HAL/Device.h
++++ b/libraries/AP_HAL/Device.h
+@@ -390,5 +390,13 @@ private:
+         uint8_t counter;
+         struct checkreg last_reg_fail;
+         struct checkreg *regs;
+-    } _checked;
++    } _checked{};
++    // NOTE: _checked is value-initialised ({}) so _checked.regs starts as a NULL
++    // capability. ArduPilot relies on operator new returning zeroed memory, but on
++    // CHERI purecap AP_Common's zeroing operator new (c++.cpp, via calloc) is not
++    // linked into the vehicle binaries: once the morello board drops
++    // -Wl,--wrap,malloc, c++.o's __real_malloc ref is dangling so the linker keeps
++    // c++.o out and libc++abi's NON-zeroing operator new is used. Without this
++    // initialiser _checked.regs holds an UNTAGGED garbage capability and
++    // ~Device()'s `delete[] _checked.regs` faults SEGV_CPERR in free() (AP43).
+ };
+diff --git a/libraries/AP_HAL/tests/test_prescaler.cpp b/libraries/AP_HAL/tests/test_prescaler.cpp
+index 119791640a..30a0c9908e 100644
+--- a/libraries/AP_HAL/tests/test_prescaler.cpp
++++ b/libraries/AP_HAL/tests/test_prescaler.cpp
+@@ -20,6 +20,10 @@ protected:
+     };
+ 
+     static TestResult test_results[];
++    // Number of entries in test_results[]. Defined below at the array
++    // definition, where the array type is complete: applying sizeof() to
++    // the incomplete in-class array type is rejected by g++ (native oracle).
++    static const uint32_t test_results_len;
+     static uint32_t test_index;
+ 
+     void test_prescaler(uint32_t clock, uint32_t target_rate, bool at_least_freq)
+@@ -40,11 +44,14 @@ protected:
+             (test_results[test_index].type == DSHOT || test_results[test_index].type == NONE));
+         test_index++;
+         EXPECT_TRUE(rate_delta < expected_delta);
+-        if (test_results[test_index].type == DSHOT) {
+-            EXPECT_TRUE(fabs(clock/(prescaler+1.0f)-target_rate) < fabsf(clock/(prescaler+2.0f)-target_rate));
+-            EXPECT_TRUE(fabs(clock/(float(prescaler))-target_rate) > fabsf(clock/(prescaler+1.0f)-target_rate));
+-        } else if(test_results[test_index].type == DSHOT_S) {
+-            EXPECT_TRUE(fabs(clock/float(prescaler)) > target_rate);
++        // Bounds-check: avoid reading past end of test_results array (UB caught by CHERI)
++        if (test_index < test_results_len) {
++            if (test_results[test_index].type == DSHOT) {
++                EXPECT_TRUE(fabs(clock/(prescaler+1.0f)-target_rate) < fabsf(clock/(prescaler+2.0f)-target_rate));
++                EXPECT_TRUE(fabs(clock/(float(prescaler))-target_rate) > fabsf(clock/(prescaler+1.0f)-target_rate));
++            } else if(test_results[test_index].type == DSHOT_S) {
++                EXPECT_TRUE(fabs(clock/float(prescaler)) > target_rate);
++            }
+         }
+     }
+ 
+@@ -215,4 +222,7 @@ PrescalerParameterizedTestFixture::TestResult PrescalerParameterizedTestFixture:
+     { 168000000, 13200000, 14000000, 11, DSHOT_S },
+     { 50000000, 13200000, 16666666, 2, DSHOT_S },
+     { 80000000, 13200000, 13333333, 5, DSHOT_S }
+-};
+\ No newline at end of file
++};
++
++const uint32_t PrescalerParameterizedTestFixture::test_results_len =
++    sizeof(test_results) / sizeof(test_results[0]);
+diff --git a/libraries/AP_HAL/utility/print_vprintf.cpp b/libraries/AP_HAL/utility/print_vprintf.cpp
+index df7b310536..6bfd954bba 100644
+--- a/libraries/AP_HAL/utility/print_vprintf.cpp
++++ b/libraries/AP_HAL/utility/print_vprintf.cpp
+@@ -429,9 +429,18 @@ flt_oper:
+                     base = 8;
+                     goto ultoa;
+                 case 'p':
+-                    flags |= FL_ALT;
+-
+-                    FALLTHROUGH;
++                    // A pointer argument is pointer-width: 8 bytes on a
++                    // conventional 64-bit target, a 16-byte capability
++                    // under CHERI purecap. The integer ultoa path below
++                    // consumes only unsigned int (4 bytes), truncating
++                    // the pointer AND desyncing the whole vararg cursor
++                    // (AP07/AP59). Consume a real pointer and format its
++                    // address value.
++                    flags |= FL_ALT | FL_ALTHEX;
++                    c = ulltoa_invert((unsigned long long)(uintptr_t)va_arg(ap, void *),
++                                      (char *)buf, 16) - (char *)buf;
++                    flags &= ~FL_NEGATIVE;
++                    break;
+                 case 'x':
+                     if (flags & FL_ALT)
+                         flags |= FL_ALTHEX;
+diff --git a/libraries/AP_HAL_SITL/UART_utils.cpp b/libraries/AP_HAL_SITL/UART_utils.cpp
+index ca4628c57b..e5dcb2558b 100644
+--- a/libraries/AP_HAL_SITL/UART_utils.cpp
++++ b/libraries/AP_HAL_SITL/UART_utils.cpp
+@@ -19,7 +19,7 @@
+ 
+ #include "UARTDriver.h"
+ 
+-#if defined(__CYGWIN__) || defined(__CYGWIN64__) || defined(__APPLE__) || defined(__OpenBSD__)
++#if defined(__CYGWIN__) || defined(__CYGWIN64__) || defined(__APPLE__) || defined(__OpenBSD__) || defined(__CHERI_PURE_CAPABILITY__)
+ #define USE_TERMIOS
+ #endif
+ 
+diff --git a/libraries/AP_NavEKF/EKF_Buffer.cpp b/libraries/AP_NavEKF/EKF_Buffer.cpp
+index b27dd084ba..cb7be3ec75 100644
+--- a/libraries/AP_NavEKF/EKF_Buffer.cpp
++++ b/libraries/AP_NavEKF/EKF_Buffer.cpp
+@@ -118,7 +118,14 @@ void ekf_ring_buffer::reset()
+ 
+ // constructor
+ ekf_imu_buffer::ekf_imu_buffer(uint8_t _elsize) :
+-    elsize(_elsize)
++    elsize(_elsize),
++    // buffer MUST be initialised: init() does `if (buffer != nullptr) free(buffer)`
++    // on it. Left uninitialised (as upstream did), it holds garbage; on a
++    // conventional target a fresh-heap zero usually hides it, but under CHERI a
++    // dirty heap yields a non-zero UNTAGGED capability that passes the != nullptr
++    // check and faults (SEGV_CPERR) inside free()/musl's allocator map. The
++    // sibling ekf_ring_buffer constructor already initialises buffer(nullptr).
++    buffer(nullptr)
+ {}
+ 
+ /*
+diff --git a/libraries/AP_Networking/wscript b/libraries/AP_Networking/wscript
+index 454a350ba2..1220002db2 100644
+--- a/libraries/AP_Networking/wscript
++++ b/libraries/AP_Networking/wscript
+@@ -8,6 +8,16 @@ def configure(cfg):
+     if not cfg.env.BOARD_CLASS in ['SITL', 'LINUX', 'ChibiOS']:
+         return
+ 
++    # Morello CHERI purecap (SITL board): the active backend is
++    # AP_NETWORKING_BACKEND_SITL (host BSD sockets), so AP_NETWORKING_NEED_LWIP is
++    # false and no lwip sources/HAL are needed. AP_Networking.cpp still does
++    # #include <lwipopts.h>, so give the board ONLY that include path. Must be
++    # handled before the generic clang early-return below (lwip itself does not
++    # build with clang, but we are not building lwip here).
++    if cfg.env.BOARD == 'morello':
++        cfg.env.INCLUDES += [str(cfg.srcnode.make_node('libraries/AP_Networking/config'))]
++        return
++
+     # networking doesn't build with clang unless using macOS
+     if platform.system() != 'Darwin' and 'clang++' in cfg.env.COMPILER_CXX:
+        return
+diff --git a/libraries/AP_Param/AP_Param.cpp b/libraries/AP_Param/AP_Param.cpp
+index 5a79ad3026..e712fc11d9 100644
+--- a/libraries/AP_Param/AP_Param.cpp
++++ b/libraries/AP_Param/AP_Param.cpp
+@@ -411,18 +411,20 @@ bool AP_Param::adjust_group_offset(uint16_t vindex, const struct GroupInfo &grou
+     }
+     if (group_info.flags & AP_PARAM_FLAG_POINTER) {
+         // group_info.offset refers to a pointer
+-        ptrdiff_t base;
++        char *base;
+         if (!get_base(var_info(vindex), base)) {
+             // the object is not allocated yet
+             return false;
+         }
+-        void **p = (void **)(base + new_offset + group_info.offset);
+-        if (*p == nullptr) {
++        // Read the pointer stored at this offset (safe under CHERI alignment rules)
++        void *p;
++        memcpy(&p, base + new_offset + group_info.offset, sizeof(p));
++        if (p == nullptr) {
+             // the object is not allocated yet
+             return false;
+         }
+         // calculate offset that is needed to take base object and adjust for this object
+-        new_offset = ((ptrdiff_t)*p) - base;
++        new_offset = (char *)p - base;
+     }
+     return true;
+ }
+@@ -430,13 +432,13 @@ bool AP_Param::adjust_group_offset(uint16_t vindex, const struct GroupInfo &grou
+ /*
+   get the base pointer for a variable, accounting for AP_PARAM_FLAG_POINTER
+  */
+-bool AP_Param::get_base(const struct Info &info, ptrdiff_t &base)
++bool AP_Param::get_base(const struct Info &info, char *&base)
+ {
+     if (info.flags & AP_PARAM_FLAG_POINTER) {
+-        base = *(ptrdiff_t *)info.ptr;
+-        return (base != (ptrdiff_t)0);
++        base = *(char *const *)info.ptr;
++        return (base != nullptr);
+     }
+-    base = (ptrdiff_t)info.ptr;
++    base = (char *)info.ptr;
+     return true;
+ }
+ 
+@@ -489,7 +491,7 @@ const struct AP_Param::Info *AP_Param::find_by_header_group(struct Param_header
+         }
+         if (group_id(group_info, group_base, i, group_shift) == phdr.group_element && type == phdr.type) {
+             // found a group element
+-            ptrdiff_t base;
++            char *base;
+             if (!get_base(var_info(vindex), base)) {
+                 continue;
+             }
+@@ -522,7 +524,7 @@ const struct AP_Param::Info *AP_Param::find_by_header(struct Param_header phdr,
+         }
+         if (type == phdr.type) {
+             // found it
+-            ptrdiff_t base;
++            char *base;
+             if (!get_base(info, base)) {
+                 return nullptr;
+             }
+@@ -544,7 +546,7 @@ const struct AP_Param::Info *AP_Param::find_var_info_group(const struct GroupInf
+                                                            struct GroupNesting      &group_nesting,
+                                                            uint8_t *                idx) const
+ {
+-    ptrdiff_t base;
++    char *base;
+     if (!get_base(var_info(vindex), base)) {
+         return nullptr;
+     }
+@@ -585,17 +587,17 @@ const struct AP_Param::Info *AP_Param::find_var_info_group(const struct GroupInf
+                 return info;
+             }
+             group_nesting.level--;
+-        } else if ((ptrdiff_t) this == base + ofs) {
++        } else if ((const char *) this == base + ofs) {
+             *group_element = group_id(group_info, group_base, i, group_shift);
+             group_ret = &group_info[i];
+             *idx = 0;
+             return &var_info(vindex);
+         } else if (type == AP_PARAM_VECTOR3F &&
+-                   (base+ofs+(ptrdiff_t)sizeof(float) == (ptrdiff_t) this ||
+-                    base+ofs+2*(ptrdiff_t)sizeof(float) == (ptrdiff_t) this)) {
++                   (base+ofs+(ptrdiff_t)sizeof(float) == (const char *) this ||
++                    base+ofs+2*(ptrdiff_t)sizeof(float) == (const char *) this)) {
+             // we are inside a Vector3f. We need to work out which
+             // element of the vector the current object refers to.
+-            *idx = (((ptrdiff_t) this) - (base+ofs))/sizeof(float);
++            *idx = (((const char *) this) - (base+ofs))/sizeof(float);
+             *group_element = group_id(group_info, group_base, i, group_shift);
+             group_ret = &group_info[i];
+             return &var_info(vindex);
+@@ -615,7 +617,7 @@ const struct AP_Param::Info *AP_Param::find_var_info(uint32_t *
+     for (uint16_t i=0; i<_num_vars; i++) {
+         const auto &info = var_info(i);
+         uint8_t type = info.type;
+-        ptrdiff_t base;
++        char *base;
+         if (!get_base(info, base)) {
+             continue;
+         }
+@@ -629,16 +631,16 @@ const struct AP_Param::Info *AP_Param::find_var_info(uint32_t *
+             if (info2 != nullptr) {
+                 return info2;
+             }
+-        } else if (base == (ptrdiff_t) this) {
++        } else if (base == (const char *) this) {
+             *group_element = 0;
+             *idx = 0;
+             return &info;
+         } else if (type == AP_PARAM_VECTOR3F &&
+-                   (base+(ptrdiff_t)sizeof(float) == (ptrdiff_t) this ||
+-                    base+2*(ptrdiff_t)sizeof(float) == (ptrdiff_t) this)) {
++                   (base+(ptrdiff_t)sizeof(float) == (const char *) this ||
++                    base+2*(ptrdiff_t)sizeof(float) == (const char *) this)) {
+             // we are inside a Vector3f. Work out which element we are
+             // referring to.
+-            *idx = (((ptrdiff_t) this) - base)/sizeof(float);
++            *idx = (((const char *) this) - base)/sizeof(float);
+             *group_element = 0;
+             return &info;
+         }
+@@ -657,7 +659,7 @@ const struct AP_Param::Info *AP_Param::find_var_info_token(const ParamToken &tok
+     uint16_t i = token.key;
+     const auto &info = var_info(i);
+     uint8_t type = info.type;
+-    ptrdiff_t base;
++    char *base;
+     if (!get_base(info, base)) {
+         return nullptr;
+     }
+@@ -673,16 +675,16 @@ const struct AP_Param::Info *AP_Param::find_var_info_token(const ParamToken &tok
+         if (info2 != nullptr) {
+             return info2;
+         }
+-    } else if (base == (ptrdiff_t) this) {
++    } else if (base == (const char *) this) {
+         *group_element = 0;
+         *idx = 0;
+         return &info;
+     } else if (type == AP_PARAM_VECTOR3F &&
+-               (base+(ptrdiff_t)sizeof(float) == (ptrdiff_t) this ||
+-                base+2*(ptrdiff_t)sizeof(float) == (ptrdiff_t) this)) {
++               (base+(ptrdiff_t)sizeof(float) == (const char *) this ||
++                base+2*(ptrdiff_t)sizeof(float) == (const char *) this)) {
+         // we are inside a Vector3f. Work out which element we are
+         // referring to.
+-        *idx = (((ptrdiff_t) this) - base)/sizeof(float);
++        *idx = (((const char *) this) - base)/sizeof(float);
+         *group_element = 0;
+         return &info;
+     }
+@@ -872,7 +874,7 @@ AP_Param::find_group(const char *name, uint16_t vindex, ptrdiff_t group_offset,
+                 return ap;
+             }
+         } else if (strcasecmp(name, group_info[i].name) == 0) {
+-            ptrdiff_t base;
++            char *base;
+             if (!get_base(var_info(vindex), base)) {
+                 continue;
+             }
+@@ -886,19 +888,20 @@ AP_Param::find_group(const char *name, uint16_t vindex, ptrdiff_t group_offset,
+                 (name[suffix_len+1] == 'X' ||
+                  name[suffix_len+1] == 'Y' ||
+                  name[suffix_len+1] == 'Z')) {
+-                ptrdiff_t base;
++                char *base;
+                 if (!get_base(var_info(vindex), base)) {
+                     continue;
+                 }
+-                AP_Float *v = (AP_Float *)(base + group_info[i].offset + group_offset);
++                // Vector3f base address - offset from properly-aligned object base
++                char *vbase = base + group_info[i].offset + group_offset;
+                 *ptype = AP_PARAM_FLOAT;
+                 switch (name[suffix_len+1]) {
+                 case 'X':
+-                    return (AP_Float *)&v[0];
++                    return (AP_Float *)(vbase);
+                 case 'Y':
+-                    return (AP_Float *)&v[1];
++                    return (AP_Float *)(vbase + sizeof(float));
+                 case 'Z':
+-                    return (AP_Float *)&v[2];
++                    return (AP_Float *)(vbase + 2*sizeof(float));
+                 }
+             }
+         }
+@@ -945,7 +948,7 @@ AP_Param::find(const char *name, enum ap_var_type *ptype, uint16_t *flags)
+             // parameters, for example CAM_P_G
+         } else if (strcasecmp(name, info.name) == 0) {
+             *ptype = (enum ap_var_type)type;
+-            ptrdiff_t base;
++            char *base;
+             if (!get_base(info, base)) {
+                 return nullptr;
+             }
+@@ -1003,7 +1006,7 @@ bool AP_Param::find_key_by_pointer_group(const void *ptr, uint16_t vindex,
+         if (group_info[i].type != AP_PARAM_GROUP) {
+             continue;
+         }
+-        ptrdiff_t base;
++        char *base;
+         if (!get_base(var_info(vindex), base)) {
+             continue;
+         }
+@@ -1101,7 +1104,7 @@ AP_Param::find_object(const char *name)
+     for (uint16_t i=0; i<_num_vars; i++) {
+         const auto &info = var_info(i);
+         if (strcasecmp(name, info.name) == 0) {
+-            ptrdiff_t base;
++            char *base;
+             if (!get_base(info, base)) {
+                 return nullptr;
+             }
+@@ -1178,7 +1181,7 @@ void AP_Param::save_sync(bool force_save, bool send_to_gcs)
+         return;
+     }
+     if (idx != 0) {
+-        ap = (const AP_Param *)((ptrdiff_t)ap) - (idx*sizeof(float));
++        ap = (const AP_Param *)((const char *)ap - (idx*sizeof(float)));
+     }
+ 
+     if (phdr.type == AP_PARAM_INT8 && ginfo != nullptr && (ginfo->flags & AP_PARAM_FLAG_ENABLE)) {
+@@ -1340,7 +1343,7 @@ bool AP_Param::load(void)
+     uint16_t ofs;
+     if (!scan(&phdr, &ofs)) {
+         // if the value isn't stored in EEPROM then set the default value
+-        ptrdiff_t base;
++        char *base;
+         if (!get_base(*info, base)) {
+             return false;
+         }
+@@ -1367,7 +1370,7 @@ bool AP_Param::load(void)
+ 
+     AP_Param *ap = this;
+     if (idx != 0) {
+-        ap = (AP_Param *)((ptrdiff_t)ap) - (idx*sizeof(float));
++        ap = (AP_Param *)((char *)ap - (idx*sizeof(float)));
+     }
+ 
+     // found it
+@@ -1493,7 +1496,7 @@ void AP_Param::set_value(enum ap_var_type type, void *ptr, float value)
+ // in the objects constructor
+ void AP_Param::setup_object_defaults(const void *object_pointer, const struct GroupInfo *group_info)
+ {
+-    ptrdiff_t base = (ptrdiff_t)object_pointer;
++    char *base = (char *)object_pointer;
+     uint8_t type;
+     for (uint8_t i=0;
+          (type=group_info[i].type) != AP_PARAM_NONE;
+@@ -1517,7 +1520,7 @@ bool AP_Param::set_object_value(const void *object_pointer,
+                                 const struct GroupInfo *group_info,
+                                 const char *name, float value)
+ {
+-    ptrdiff_t base = (ptrdiff_t)object_pointer;
++    char *base = (char *)object_pointer;
+     uint8_t type;
+     bool found = false;
+     for (uint8_t i=0;
+@@ -1543,7 +1546,7 @@ void AP_Param::setup_sketch_defaults(void)
+         const auto &info = var_info(i);
+         uint8_t type = info.type;
+         if (type <= AP_PARAM_FLOAT) {
+-            ptrdiff_t base;
++            char *base;
+             if (get_base(info, base)) {
+                 set_value((enum ap_var_type)type, (void*)base,
+                           get_default_value((const AP_Param *)base, info));
+@@ -1690,7 +1693,7 @@ void AP_Param::load_object_from_eeprom(const void *object_pointer, const struct
+             }
+             const struct GroupInfo *ginfo = get_group_info(group_info[i]);
+             if (ginfo != nullptr) {
+-                load_object_from_eeprom((void *)(((ptrdiff_t)object_pointer)+new_offset), ginfo);
++                load_object_from_eeprom((void *)((const char *)object_pointer + new_offset), ginfo);
+             }
+         }
+         uint16_t ofs = sizeof(AP_Param::EEPROM_header);
+@@ -1709,7 +1712,7 @@ void AP_Param::load_object_from_eeprom(const void *object_pointer, const struct
+                 
+                 info = find_by_header(phdr, &ptr);
+                 if (info != nullptr) {
+-                    if ((ptrdiff_t)ptr == ((ptrdiff_t)object_pointer)+group_info[i].offset) {
++                    if (ptr == (void *)((const char *)object_pointer + group_info[i].offset)) {
+                         _storage.read_block(ptr, ofs+sizeof(phdr), type_size((enum ap_var_type)phdr.type));
+                         break;
+                     }
+@@ -1740,7 +1743,7 @@ AP_Param *AP_Param::first(ParamToken *token, enum ap_var_type *ptype, float *def
+     if (_num_vars == 0) {
+         return nullptr;
+     }
+-    ptrdiff_t base;
++    char *base;
+     if (!get_base(var_info(0), base)) {
+         // should be impossible, first var needs to be non-pointer
+         return nullptr;
+@@ -1803,7 +1806,7 @@ AP_Param *AP_Param::next_group(const uint16_t vindex, const struct GroupInfo *gr
+                 if (ptype != nullptr) {
+                     *ptype = type;
+                 }
+-                ptrdiff_t base;
++                char *base;
+                 if (!get_base(var_info(vindex), base)) {
+                     continue;
+                 }
+@@ -1837,11 +1840,11 @@ AP_Param *AP_Param::next_group(const uint16_t vindex, const struct GroupInfo *gr
+                     if (ptype != nullptr) {
+                         *ptype = AP_PARAM_FLOAT;
+                     }
+-                    ptrdiff_t base;
++                    char *base;
+                     if (!get_base(var_info(vindex), base)) {
+                         continue;
+                     }
+-                    ptrdiff_t ofs = base + group_info[i].offset + group_offset;
++                    char *ofs = base + group_info[i].offset + group_offset;
+                     ofs += sizeof(float)*(token->idx - 1u);
+ #if AP_PARAM_DEFAULTS_ENABLED
+                     if (default_val != nullptr) {
+@@ -1875,7 +1878,7 @@ AP_Param *AP_Param::next(ParamToken *token, enum ap_var_type *ptype, bool skip_d
+         if (ptype != nullptr) {
+             *ptype = AP_PARAM_FLOAT;
+         }
+-        AP_Param *ret = (AP_Param *)(((token->idx - 1u)*sizeof(float))+(ptrdiff_t)var_info(i).ptr);
++        AP_Param *ret = (AP_Param *)((const char *)var_info(i).ptr + (token->idx - 1u)*sizeof(float));
+ #if AP_PARAM_DEFAULTS_ENABLED
+         if (default_val != nullptr) {
+             *default_val = get_default_value(ret, var_info(i));
+@@ -2608,7 +2611,7 @@ float AP_Param::get_default_value(const AP_Param *vp, const struct GroupInfo &in
+         }
+     }
+     if ((info.flags & AP_PARAM_FLAG_DEFAULT_POINTER) != 0) {
+-        return *((float*)((ptrdiff_t)vp - info.def_value_offset));
++        return *((const float*)((const char *)vp - info.def_value_offset));
+     }
+     return info.def_value;
+ }
+@@ -2621,7 +2624,7 @@ float AP_Param::get_default_value(const AP_Param *vp, const struct Info &info)
+         }
+     }
+     if ((info.flags & AP_PARAM_FLAG_DEFAULT_POINTER) != 0) {
+-        return *((float*)((ptrdiff_t)vp - info.def_value_offset));
++        return *((const float*)((const char *)vp - info.def_value_offset));
+     }
+     return info.def_value;
+ }
+diff --git a/libraries/AP_Param/AP_Param.h b/libraries/AP_Param/AP_Param.h
+index dd8545aa98..5389980733 100644
+--- a/libraries/AP_Param/AP_Param.h
++++ b/libraries/AP_Param/AP_Param.h
+@@ -696,7 +696,7 @@ private:
+     static bool                 duplicate_key(uint16_t vindex, uint16_t key);
+ 
+     static bool adjust_group_offset(uint16_t vindex, const struct GroupInfo &group_info, ptrdiff_t &new_offset);
+-    static bool get_base(const struct Info &info, ptrdiff_t &base);
++    static bool get_base(const struct Info &info, char *&base);
+ 
+     /// get group_info pointer based on flags
+     static const struct GroupInfo *get_group_info(const struct GroupInfo &ginfo);
+@@ -856,7 +856,11 @@ private:
+ 
+     // support for background saving of parameters. We pack it to reduce memory for the
+     // queue
++    #if defined(__CHERI_PURE_CAPABILITY__)
++    struct param_save {
++#else
+     struct PACKED param_save {
++#endif
+         AP_Param *param;
+         bool force_save;
+     };
+diff --git a/libraries/SITL/tests/wscript b/libraries/SITL/tests/wscript
+index 09b44623a2..3438fd042e 100644
+--- a/libraries/SITL/tests/wscript
++++ b/libraries/SITL/tests/wscript
+@@ -3,7 +3,7 @@
+ 
+ def build(bld):
+ 
+-    if bld.env.BOARD != 'sitl':
++    if bld.env.BOARD not in ('sitl', 'morello'):
+         return
+ 
+     bld.ap_find_tests(

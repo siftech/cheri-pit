@@ -1,0 +1,156 @@
+diff --git a/lapi.c b/lapi.c
+index 332e97d1..12c796d1 100644
+--- a/lapi.c
++++ b/lapi.c
+@@ -475,7 +475,7 @@ LUA_API lua_State *lua_tothread (lua_State *L, int idx) {
+ LUA_API const void *lua_topointer (lua_State *L, int idx) {
+   const TValue *o = index2value(L, idx);
+   switch (ttypetag(o)) {
+-    case LUA_VLCF: return cast_voidp(cast_sizet(fvalue(o)));
++    case LUA_VLCF: return cast_voidp(fvalue(o));
+     case LUA_VUSERDATA: case LUA_VLIGHTUSERDATA:
+       return touserdata(o);
+     default: {
+diff --git a/lobject.h b/lobject.h
+index 980e42f8..6836c93c 100644
+--- a/lobject.h
++++ b/lobject.h
+@@ -16,6 +16,20 @@
+ #include "lua.h"
+ 
+ 
++/*
++** On CHERI purecap, C89 flexible array members declared as field[1]
++** get sub-object bounds tightened to 1 element, causing CHERIBNDERR.
++** This annotation tells the compiler to extend bounds to the
++** remaining allocation size.
++*/
++#if defined(__CHERI_PURE_CAPABILITY__)
++#define CHERI_FLEX_ARRAY \
++    __attribute__((cheri_subobject_bounds_use_remaining_size))
++#else
++#define CHERI_FLEX_ARRAY
++#endif
++
++
+ /*
+ ** Extra types for collectable non-values
+ */
+@@ -392,7 +406,7 @@ typedef struct TString {
+     size_t lnglen;  /* length for long strings */
+     struct TString *hnext;  /* linked list for hash table */
+   } u;
+-  char contents[1];
++  char contents[1] CHERI_FLEX_ARRAY;
+ } TString;
+ 
+ 
+@@ -462,7 +476,7 @@ typedef struct Udata {
+   size_t len;  /* number of bytes */
+   struct Table *metatable;
+   GCObject *gclist;
+-  UValue uv[1];  /* user values */
++  UValue uv[1] CHERI_FLEX_ARRAY;  /* user values */
+ } Udata;
+ 
+ 
+@@ -647,14 +661,14 @@ typedef struct UpVal {
+ typedef struct CClosure {
+   ClosureHeader;
+   lua_CFunction f;
+-  TValue upvalue[1];  /* list of upvalues */
++  TValue upvalue[1] CHERI_FLEX_ARRAY;  /* list of upvalues */
+ } CClosure;
+ 
+ 
+ typedef struct LClosure {
+   ClosureHeader;
+   struct Proto *p;
+-  UpVal *upvals[1];  /* list of upvalues */
++  UpVal *upvals[1] CHERI_FLEX_ARRAY;  /* list of upvalues */
+ } LClosure;
+ 
+ 
+diff --git a/loslib.c b/loslib.c
+index ba80d72c..4ccc1515 100644
+--- a/loslib.c
++++ b/loslib.c
+@@ -386,7 +386,30 @@ static int os_setlocale (lua_State *L) {
+      "numeric", "time", NULL};
+   const char *l = luaL_optstring(L, 1, NULL);
+   int op = luaL_checkoption(L, 2, "all", catnames);
+-  lua_pushstring(L, setlocale(cat[op], l));
++  const char *result = setlocale(cat[op], l);
++  /*
++  ** musl libc: setlocale() may return success for locale names it
++  ** recognizes syntactically, but does not actually implement locale-
++  ** specific numeric behavior (decimal_point stays '.' regardless).
++  ** When a non-query setlocale affects LC_NUMERIC, verify that the C
++  ** library's localeconv() decimal_point is consistent.  If it is not,
++  ** report failure so that Lua scripts can correctly skip locale tests.
++  */
++  if (result != NULL && l != NULL  /* non-query, succeeded */
++      && (cat[op] == LC_ALL || cat[op] == LC_NUMERIC)
++      && strcmp(l, "C") != 0 && strcmp(l, "POSIX") != 0
++      && strcmp(l, "") != 0) {
++    /* Check if the decimal point actually changed from the C default. */
++    char *endp;
++    (void)strtod("1,5", &endp);
++    if (*endp == ',') {
++      /* strtod stopped at the comma -- locale did not take effect.
++      ** Restore C locale and report failure.  */
++      setlocale(cat[op], "C");
++      result = NULL;
++    }
++  }
++  lua_pushstring(L, result);
+   return 1;
+ }
+ 
+diff --git a/ltests.c b/ltests.c
+index a27cdb07..34f9c6c0 100644
+--- a/ltests.c
++++ b/ltests.c
+@@ -1106,13 +1106,13 @@ static int newuserdata (lua_State *L) {
+ 
+ static int pushuserdata (lua_State *L) {
+   lua_Integer u = luaL_checkinteger(L, 1);
+-  lua_pushlightuserdata(L, cast_voidp(cast_sizet(u)));
++  lua_pushlightuserdata(L, cast_voidp(cast(uintptr_t, u)));
+   return 1;
+ }
+ 
+ 
+ static int udataval (lua_State *L) {
+-  lua_pushinteger(L, cast(long, lua_touserdata(L, 1)));
++  lua_pushinteger(L, cast(lua_Integer, cast(uintptr_t, lua_touserdata(L, 1))));
+   return 1;
+ }
+ 
+@@ -1456,7 +1456,7 @@ static int runC (lua_State *L, lua_State *L1, const char *pc) {
+     }
+     else if EQ("func2num") {
+       lua_CFunction func = lua_tocfunction(L1, getindex);
+-      lua_pushnumber(L1, cast_sizet(func));
++      lua_pushnumber(L1, cast(lua_Number, cast(uintptr_t, func)));
+     }
+     else if EQ("getfield") {
+       int t = getindex;
+@@ -1625,7 +1625,7 @@ static int runC (lua_State *L, lua_State *L1, const char *pc) {
+     }
+     else if EQ("rawgetp") {
+       int t = getindex;
+-      lua_rawgetp(L1, t, cast_voidp(cast_sizet(getnum)));
++      lua_rawgetp(L1, t, cast_voidp(cast(uintptr_t, getnum)));
+     }
+     else if EQ("rawset") {
+       int t = getindex;
+@@ -1637,7 +1637,7 @@ static int runC (lua_State *L, lua_State *L1, const char *pc) {
+     }
+     else if EQ("rawsetp") {
+       int t = getindex;
+-      lua_rawsetp(L1, t, cast_voidp(cast_sizet(getnum)));
++      lua_rawsetp(L1, t, cast_voidp(cast(uintptr_t, getnum)));
+     }
+     else if EQ("remove") {
+       lua_remove(L1, getnum);

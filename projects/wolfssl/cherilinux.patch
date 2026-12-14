@@ -1,0 +1,376 @@
+diff --git a/tests/api/test_certman.c b/tests/api/test_certman.c
+index dfce123341..1783b9caeb 100644
+--- a/tests/api/test_certman.c
++++ b/tests/api/test_certman.c
+@@ -1620,49 +1620,49 @@ int test_wolfSSL_CertManagerCRL(void)
+         0x86, 0xF7, 0x0D, 0x01, 0x09, 0x01, 0x16, 0x10,
+         0x69, 0x6E, 0x66, 0x6F, 0x40, 0x77, 0x6F, 0x6C,
+         0x66, 0x73, 0x73, 0x6C, 0x2E, 0x63, 0x6F, 0x6D,
+-        0x17, 0x0D, 0x32, 0x34, 0x30, 0x31, 0x30, 0x39,
+-        0x30, 0x30, 0x33, 0x34, 0x33, 0x30, 0x5A, 0x17,
+-        0x0D, 0x32, 0x36, 0x31, 0x30, 0x30, 0x35, 0x30,
+-        0x30, 0x33, 0x34, 0x33, 0x30, 0x5A, 0x30, 0x14,
++        0x17, 0x0D, 0x32, 0x35, 0x31, 0x31, 0x31, 0x33,
++        0x32, 0x30, 0x34, 0x31, 0x35, 0x30, 0x5A, 0x17,
++        0x0D, 0x32, 0x38, 0x30, 0x38, 0x30, 0x39, 0x32,
++        0x30, 0x34, 0x31, 0x35, 0x30, 0x5A, 0x30, 0x14,
+         0x30, 0x12, 0x02, 0x01, 0x02, 0x17, 0x0D, 0x32,
+-        0x34, 0x30, 0x31, 0x30, 0x39, 0x30, 0x30, 0x33,
+-        0x34, 0x33, 0x30, 0x5A, 0xA0, 0x0E, 0x30, 0x0C,
++        0x35, 0x31, 0x31, 0x31, 0x33, 0x32, 0x30, 0x34,
++        0x31, 0x35, 0x30, 0x5A, 0xA0, 0x0E, 0x30, 0x0C,
+         0x30, 0x0A, 0x06, 0x03, 0x55, 0x1D, 0x14, 0x04,
+         0x03, 0x02, 0x01, 0x02, 0x30, 0x0D, 0x06, 0x09,
+         0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01,
+         0x0B, 0x05, 0x00, 0x03, 0x82, 0x01, 0x01, 0x00,
+-        0xB3, 0x6F, 0xED, 0x72, 0xD2, 0x73, 0x6A, 0x77,
+-        0xBF, 0x3A, 0x55, 0xBC, 0x54, 0x18, 0x6A, 0x71,
+-        0xBC, 0x6A, 0xCC, 0xCD, 0x5D, 0x90, 0xF5, 0x64,
+-        0x8D, 0x1B, 0xF0, 0xE0, 0x48, 0x7B, 0xF2, 0x7B,
+-        0x06, 0x86, 0x53, 0x63, 0x9B, 0xD8, 0x24, 0x15,
+-        0x10, 0xB1, 0x19, 0x96, 0x9B, 0xD2, 0x75, 0xA8,
+-        0x25, 0xA2, 0x35, 0xA9, 0x14, 0xD6, 0xD5, 0x5E,
+-        0x53, 0xE3, 0x34, 0x9D, 0xF2, 0x8B, 0x07, 0x19,
+-        0x9B, 0x1F, 0xF1, 0x02, 0x0F, 0x04, 0x46, 0xE8,
+-        0xB8, 0xB6, 0xF2, 0x8D, 0xC7, 0xC0, 0x15, 0x3E,
+-        0x3E, 0x8E, 0x96, 0x73, 0x15, 0x1E, 0x62, 0xF6,
+-        0x4E, 0x2A, 0xF7, 0xAA, 0xA0, 0x91, 0x80, 0x12,
+-        0x7F, 0x81, 0x0C, 0x65, 0xCC, 0x38, 0xBE, 0x58,
+-        0x6C, 0x14, 0xA5, 0x21, 0xA1, 0x8D, 0xF7, 0x8A,
+-        0xB9, 0x24, 0xF4, 0x2D, 0xCA, 0xC0, 0x67, 0x43,
+-        0x0B, 0xC8, 0x1C, 0xB4, 0x7D, 0x12, 0x7F, 0xA2,
+-        0x1B, 0x19, 0x0E, 0x94, 0xCF, 0x7B, 0x9F, 0x75,
+-        0xA0, 0x08, 0x9A, 0x67, 0x3F, 0x87, 0x89, 0x3E,
+-        0xF8, 0x58, 0xA5, 0x8A, 0x1B, 0x2D, 0xDA, 0x9B,
+-        0xD0, 0x1B, 0x18, 0x92, 0xC3, 0xD2, 0x6A, 0xD7,
+-        0x1C, 0xFC, 0x45, 0x69, 0x77, 0xC3, 0x57, 0x65,
+-        0x75, 0x99, 0x9E, 0x47, 0x2A, 0x20, 0x25, 0xEF,
+-        0x90, 0xF2, 0x5F, 0x3B, 0x7D, 0x9C, 0x7D, 0x00,
+-        0xEA, 0x92, 0x54, 0xEB, 0x0B, 0xE7, 0x17, 0xAF,
+-        0x24, 0x1A, 0xF9, 0x7C, 0x83, 0x50, 0x68, 0x1D,
+-        0xDC, 0x5B, 0x60, 0x12, 0xA7, 0x52, 0x78, 0xD9,
+-        0xA9, 0xB0, 0x1F, 0x59, 0x48, 0x36, 0xC7, 0xA6,
+-        0x97, 0x34, 0xC7, 0x87, 0x3F, 0xAE, 0xFD, 0xA9,
+-        0x56, 0x5D, 0x48, 0xCC, 0x89, 0x7A, 0x79, 0x60,
+-        0x8F, 0x9B, 0x2B, 0x63, 0x3C, 0xB3, 0x04, 0x1D,
+-        0x5F, 0xF7, 0x20, 0xD2, 0xFD, 0xF2, 0x51, 0xB1,
+-        0x96, 0x93, 0x13, 0x5B, 0xAB, 0x74, 0x82, 0x8B
++        0xB7, 0x0D, 0x1C, 0x78, 0x99, 0x1C, 0xE8, 0x0B,
++        0xD9, 0x33, 0xA2, 0x95, 0x01, 0xAD, 0xCF, 0x35,
++        0xE9, 0x86, 0x28, 0x7F, 0x49, 0x6B, 0x93, 0x76,
++        0xC1, 0x70, 0x08, 0x61, 0xAA, 0x77, 0x57, 0x34,
++        0xAF, 0x45, 0x82, 0x78, 0x5D, 0x3B, 0x7B, 0x67,
++        0xCA, 0xB4, 0xFB, 0xD1, 0x68, 0x13, 0xBE, 0x34,
++        0x94, 0x84, 0x2D, 0x65, 0xAD, 0x97, 0x52, 0x69,
++        0x1D, 0x67, 0xEA, 0x8E, 0xA7, 0xFF, 0x21, 0x0F,
++        0x21, 0x6C, 0x8C, 0x75, 0x7F, 0xC7, 0x50, 0xC5,
++        0x6B, 0xA5, 0xFD, 0xCD, 0x3F, 0x91, 0x64, 0x7B,
++        0x5E, 0x0F, 0x4A, 0x9C, 0xC8, 0xCD, 0x39, 0xA0,
++        0x30, 0xAD, 0x80, 0x27, 0x50, 0xE0, 0xA7, 0xBF,
++        0x19, 0x68, 0xCF, 0x6B, 0x26, 0x75, 0x51, 0x14,
++        0x77, 0x5A, 0x62, 0x6D, 0xBC, 0x66, 0x1A, 0x90,
++        0xF7, 0x00, 0x09, 0x34, 0xC7, 0xD0, 0x9D, 0x81,
++        0xF3, 0xB5, 0x9F, 0x90, 0x40, 0x02, 0x8D, 0x3F,
++        0x68, 0x7F, 0x0D, 0x1D, 0xC5, 0x00, 0x32, 0xE5,
++        0xCF, 0x42, 0x35, 0x1C, 0xB6, 0xEB, 0x02, 0xA8,
++        0xD7, 0x2A, 0xA7, 0xF3, 0xF1, 0x10, 0xE2, 0xD5,
++        0x9E, 0x41, 0xDE, 0x2F, 0x78, 0x7D, 0x7F, 0xAD,
++        0x68, 0x06, 0xA0, 0x6D, 0x40, 0x96, 0xDD, 0x35,
++        0x59, 0x4D, 0xA0, 0xD3, 0xBD, 0x2E, 0xBA, 0xB6,
++        0x75, 0xF8, 0x1C, 0x43, 0xB9, 0xC0, 0xB7, 0x75,
++        0xC4, 0x38, 0x59, 0x46, 0x00, 0x71, 0xAB, 0x5A,
++        0xDF, 0xF5, 0x62, 0xE9, 0xAC, 0x2B, 0x76, 0x11,
++        0x4F, 0x1B, 0x42, 0x2C, 0xDD, 0xB2, 0x38, 0x6E,
++        0x57, 0xCF, 0xC5, 0x75, 0x67, 0x4C, 0x3E, 0x27,
++        0xBB, 0x4C, 0xD5, 0x09, 0x2C, 0x4A, 0x13, 0x3D,
++        0x8B, 0x9C, 0x89, 0x76, 0xB7, 0xBD, 0x73, 0x1B,
++        0x64, 0x50, 0xEA, 0xD5, 0x13, 0x0E, 0x51, 0x48,
++        0xD8, 0x43, 0x08, 0x93, 0x00, 0x85, 0x8F, 0x2F,
++        0x08, 0xAD, 0x0D, 0xAA, 0xD6, 0x6C, 0xF8, 0x3D
+     };
+ 
+     WOLFSSL_CERT_MANAGER* cm = NULL;
+diff --git a/wolfcrypt/src/asn.c b/wolfcrypt/src/asn.c
+index fea4498637..75f5da5930 100644
+--- a/wolfcrypt/src/asn.c
++++ b/wolfcrypt/src/asn.c
+@@ -23542,6 +23542,18 @@ int wc_EncryptedInfoGet(EncryptedInfo* info, const char* cipherInfo)
+     return ret;
+ }
+ 
++#if defined(__CHERI_PURE_CAPABILITY__) && defined(__clang__)
++/* WC_CHERI_O2_MISCOMPILE_WORKAROUND: Morello LLVM miscompiles this function at
++ * -O2 under purecap. Encrypted-PEM (DEK-Info:) parsing then returns BUFFER_E
++ * (-132) even though the C is well-defined (pointer comparisons/subtractions
++ * within one buffer) and the primitives' KATs pass. Native builds and purecap
++ * -O1/-O0 pass; the -O1 asn.c object alone, or optnone on this one function
++ * alone, fixes it. Disable optimization for this single function only; do not
++ * alter the body. See guide/src/project-notes.md (wolfSSL 5.9.1) and
++ * debugging.md "-O2 isolation".
++ */
++__attribute__((optnone))
++#endif
+ int wc_EncryptedInfoParse(EncryptedInfo* info, const char** pBuffer,
+                           size_t bufSz)
+ {
+diff --git a/wolfcrypt/src/sakke.c b/wolfcrypt/src/sakke.c
+index 97de612b8e..30dcb30564 100644
+--- a/wolfcrypt/src/sakke.c
++++ b/wolfcrypt/src/sakke.c
+@@ -2649,12 +2649,21 @@ static int sakke_modexp_loop(SakkeKey* key, mp_int* b, mp_int* e, mp_proj* r,
+             err = sakke_proj_mul_qx1(c[0], by, prime, mp, c[j^1], t1, t2);
+ #else
+             err = sakke_proj_mul_qx1(c[0], by, prime, mp, c[2], t1, t2);
++#ifdef __CHERI_PURE_CAPABILITY__
++            /* AP44: c[0] and c[1] are separate ecc_point allocations with
++             * independent capability bounds. Cannot re-derive one from the
++             * other's capability (CHERIBNDERR). Use array indexing instead;
++             * c[j^1] is a data-dependent load (no branch on secret bit). */
++            mp_copy(c[2]->x, c[j^1]->x);
++            mp_copy(c[2]->y, c[j^1]->y);
++#else
+             mp_copy(c[2]->x,
+             (mp_int*) ( ((wc_ptr_t)c[0]->x & wc_off_on_addr[j]) +
+                         ((wc_ptr_t)c[1]->x & wc_off_on_addr[j^1]) ) );
+             mp_copy(c[2]->y,
+             (mp_int*) ( ((wc_ptr_t)c[0]->y & wc_off_on_addr[j]) +
+                         ((wc_ptr_t)c[1]->y & wc_off_on_addr[j^1]) ) );
++#endif
+ #endif
+         }
+     }
+diff --git a/wolfcrypt/src/sp_int.c b/wolfcrypt/src/sp_int.c
+index 255b43f001..8a961668dd 100644
+--- a/wolfcrypt/src/sp_int.c
++++ b/wolfcrypt/src/sp_int.c
+@@ -5124,6 +5124,19 @@ static WC_INLINE sp_int_digit sp_div_word(sp_int_digit hi, sp_int_digit lo,
+ #endif
+ #endif
+ 
++#ifdef __CHERI_PURE_CAPABILITY__
++/* AP44: Constant-time branchless pointer select for CHERI purecap.
++ * Computes the address branchlessly using ptraddr_t, then re-derives
++ * from t0's capability (safe because all t[] share a contiguous allocation). */
++#define SP_CT_SELECT(t0, t1, sel) \
++    ((sp_int*)__builtin_cheri_address_set((void*)(t0), \
++        ((ptraddr_t)(t0) & sp_off_on_addr[(sel)^1]) + \
++        ((ptraddr_t)(t1) & sp_off_on_addr[(sel)])))
++#else
++#define SP_CT_SELECT(t0, t1, sel) \
++    ((sp_int*)(((size_t)(t0) & sp_off_on_addr[(sel)^1]) + \
++               ((size_t)(t1) & sp_off_on_addr[(sel)])))
++#endif
+ 
+ #if defined(WOLFSSL_HAVE_SP_DH) || defined(WOLFSSL_HAVE_SP_RSA)
+ 
+@@ -13157,13 +13170,11 @@ static int _sp_exptmod_ex(const sp_int* b, const sp_int* e, int bits,
+             }
+ #else
+             /* 4.1. t[s] = t[s] ^ 2 */
+-            _sp_copy((sp_int*)(((size_t)t[0] & sp_off_on_addr[s^1]) +
+-                               ((size_t)t[1] & sp_off_on_addr[s  ])),
++            _sp_copy(SP_CT_SELECT(t[0], t[1], s),
+                      t[2]);
+             err = sp_sqrmod(t[2], m, t[2]);
+             _sp_copy(t[2],
+-                     (sp_int*)(((size_t)t[0] & sp_off_on_addr[s^1]) +
+-                               ((size_t)t[1] & sp_off_on_addr[s  ])));
++                     SP_CT_SELECT(t[0], t[1], s));
+ 
+             if (err == MP_OKAY) {
+                 /* 4.2. y = e[i] */
+@@ -13174,13 +13185,11 @@ static int _sp_exptmod_ex(const sp_int* b, const sp_int* e, int bits,
+                 /* 4.4  s = s | y */
+                 s |= y;
+                 /* 4.5. t[j] = t[j] * b */
+-                _sp_copy((sp_int*)(((size_t)t[0] & sp_off_on_addr[j^1]) +
+-                                   ((size_t)t[1] & sp_off_on_addr[j  ])),
++                _sp_copy(SP_CT_SELECT(t[0], t[1], j),
+                          t[2]);
+                 err = _sp_mulmod(t[2], b, m, t[2]);
+                 _sp_copy(t[2],
+-                         (sp_int*)(((size_t)t[0] & sp_off_on_addr[j^1]) +
+-                                   ((size_t)t[1] & sp_off_on_addr[j  ])));
++                         SP_CT_SELECT(t[0], t[1], j));
+             }
+ #endif
+         }
+@@ -13270,8 +13279,7 @@ static int _sp_exptmod_ex(const sp_int* b, const sp_int* e, int bits,
+             err = sp_mulmod(t[0], t[1], m, t[2]);
+             /* 3.3. t[3] = t[y] ^ 2 */
+             if (err == MP_OKAY) {
+-                _sp_copy((sp_int*)(((size_t)t[0] & sp_off_on_addr[y^1]) +
+-                                   ((size_t)t[1] & sp_off_on_addr[y  ])),
++                _sp_copy(SP_CT_SELECT(t[0], t[1], y),
+                          t[3]);
+                 err = sp_sqrmod(t[3], m, t[3]);
+             }
+@@ -13394,16 +13402,14 @@ static int _sp_exptmod_mont_ex(const sp_int* b, const sp_int* e, int bits,
+         /* 6. For i in (bits-1)...0 */
+         for (i = bits - 1; (err == MP_OKAY) && (i >= 0); i--) {
+             /* 6.1. t[s] = t[s] ^ 2 */
+-            _sp_copy((sp_int*)(((size_t)t[0] & sp_off_on_addr[s^1]) +
+-                               ((size_t)t[1] & sp_off_on_addr[s  ])),
++            _sp_copy(SP_CT_SELECT(t[0], t[1], s),
+                      t[3]);
+             err = sp_sqr(t[3], t[3]);
+             if (err == MP_OKAY) {
+                 err = _sp_mont_red(t[3], m, mp, 0);
+             }
+             _sp_copy(t[3],
+-                     (sp_int*)(((size_t)t[0] & sp_off_on_addr[s^1]) +
+-                               ((size_t)t[1] & sp_off_on_addr[s  ])));
++                     SP_CT_SELECT(t[0], t[1], s));
+ 
+             if (err == MP_OKAY) {
+                 /* 6.2. y = e[i] */
+@@ -13415,16 +13421,14 @@ static int _sp_exptmod_mont_ex(const sp_int* b, const sp_int* e, int bits,
+                 s |= y;
+ 
+                 /* 6.5. t[j] = t[j] * bm */
+-                _sp_copy((sp_int*)(((size_t)t[0] & sp_off_on_addr[j^1]) +
+-                                   ((size_t)t[1] & sp_off_on_addr[j  ])),
++                _sp_copy(SP_CT_SELECT(t[0], t[1], j),
+                          t[3]);
+                 err = sp_mul(t[3], t[2], t[3]);
+                 if (err == MP_OKAY) {
+                     err = _sp_mont_red(t[3], m, mp, 0);
+                 }
+                 _sp_copy(t[3],
+-                         (sp_int*)(((size_t)t[0] & sp_off_on_addr[j^1]) +
+-                                   ((size_t)t[1] & sp_off_on_addr[j  ])));
++                         SP_CT_SELECT(t[0], t[1], j));
+             }
+         }
+         if (err == MP_OKAY) {
+@@ -13534,8 +13538,7 @@ static int _sp_exptmod_mont_ex(const sp_int* b, const sp_int* e, int bits,
+             }
+             /* 4.3. t[3] = t[y] ^ 2 */
+             if (err == MP_OKAY) {
+-                _sp_copy((sp_int*)(((size_t)t[0] & sp_off_on_addr[y^1]) +
+-                                   ((size_t)t[1] & sp_off_on_addr[y  ])),
++                _sp_copy(SP_CT_SELECT(t[0], t[1], y),
+                          t[3]);
+                 err = sp_sqr(t[3], t[3]);
+             }
+diff --git a/wolfcrypt/src/wc_port.c b/wolfcrypt/src/wc_port.c
+index 92283abdfe..c203ef3bc2 100644
+--- a/wolfcrypt/src/wc_port.c
++++ b/wolfcrypt/src/wc_port.c
+@@ -4389,8 +4389,23 @@ char* wolfSSL_strnstr(const char* s1, const char* s2, unsigned int n)
+             return MEMORY_E;
+         }
+     #elif defined(__LINUX__)
++    #ifdef __CHERI_PURE_CAPABILITY__
++        /* AP14: musl purecap default stack (~128KB) is too small for crypto/TLS
++         * workloads where 128-bit capabilities double stack frame sizes. */
++        {
++            pthread_attr_t attr;
++            pthread_attr_init(&attr);
++            pthread_attr_setstacksize(&attr, 1024 * 1024); /* 1 MiB */
++            if (pthread_create(thread, &attr, cb, arg)) {
++                pthread_attr_destroy(&attr);
++                return MEMORY_E;
++            }
++            pthread_attr_destroy(&attr);
++        }
++    #else
+         if (pthread_create(thread, NULL, cb, arg))
+             return MEMORY_E;
++    #endif
+     #endif
+         return 0;
+     }
+@@ -4918,8 +4933,23 @@ char* wolfSSL_strnstr(const char* s1, const char* s2, unsigned int n)
+         if (thread == NULL || cb == NULL)
+             return BAD_FUNC_ARG;
+ 
++    #ifdef __CHERI_PURE_CAPABILITY__
++        /* AP14: musl purecap default stack (~128KB) is too small for crypto/TLS
++         * workloads where 128-bit capabilities double stack frame sizes. */
++        {
++            pthread_attr_t attr;
++            pthread_attr_init(&attr);
++            pthread_attr_setstacksize(&attr, 1024 * 1024); /* 1 MiB */
++            if (pthread_create(thread, &attr, cb, arg) != 0) {
++                pthread_attr_destroy(&attr);
++                return MEMORY_E;
++            }
++            pthread_attr_destroy(&attr);
++        }
++    #else
+         if (pthread_create(thread, NULL, cb, arg) != 0)
+             return MEMORY_E;
++    #endif
+ 
+         return 0;
+     }
+diff --git a/wolfssl/internal.h b/wolfssl/internal.h
+index 5e512f76eb..5585a05a5a 100644
+--- a/wolfssl/internal.h
++++ b/wolfssl/internal.h
+@@ -5750,7 +5750,15 @@ typedef struct BuildMsgArgs {
+         BuildMsgArgs  buildArgs; /* holder for current BuildMessage args */
+ #endif
+         FreeArgsCb    freeArgs; /* function pointer to cleanup args */
++#if defined(__CHERI_PURE_CAPABILITY__)
++        /* CHERI purecap: pointers are 16 bytes and require 16-byte alignment.
++         * The Args structs (ScvArgs, SskeArgs, etc.) contain pointer fields
++         * that grow from 8 to 16 bytes each, so the buffer must be larger.
++         * _Alignas ensures capability alignment for pointer fields. */
++        _Alignas(void *) word32 args[MAX_ASYNC_ARGS * 2];
++#else
+         word32        args[MAX_ASYNC_ARGS]; /* holder for current args */
++#endif
+     };
+ #endif
+ 
+diff --git a/wolfssl/openssl/md5.h b/wolfssl/openssl/md5.h
+index 4562020da5..675c8237cc 100644
+--- a/wolfssl/openssl/md5.h
++++ b/wolfssl/openssl/md5.h
+@@ -44,6 +44,10 @@ typedef struct WOLFSSL_MD5_CTX {
+     /* big enough to hold wolfcrypt md5, but check on init */
+ #ifdef STM32_HASH
+     void* holder[(112 + WC_ASYNC_DEV_SIZE + sizeof(STM32_HASH_Context)) / sizeof(void*)];
++#elif defined(__CHERI_PURE_CAPABILITY__)
++    /* AP36: CHERI purecap pointers are 16 bytes; double the base size to
++     * accommodate the larger wc_Md5 struct layout. */
++    void* holder[(224 + WC_ASYNC_DEV_SIZE) / sizeof(void*)];
+ #else
+     void* holder[(112 + WC_ASYNC_DEV_SIZE) / sizeof(void*)];
+ #endif
+diff --git a/wolfssl/openssl/rc4.h b/wolfssl/openssl/rc4.h
+index d0fdf336cb..9e4f746981 100644
+--- a/wolfssl/openssl/rc4.h
++++ b/wolfssl/openssl/rc4.h
+@@ -39,7 +39,12 @@
+  * the size of RC4_KEY structures. */
+ typedef struct WOLFSSL_RC4_KEY {
+     /* big enough for Arc4 from wolfssl/wolfcrypt/arc4.h */
++#ifdef __CHERI_PURE_CAPABILITY__
++    /* AP36: CHERI purecap pointers are 16 bytes; double the base size. */
++    void* holder[(544 + WC_ASYNC_DEV_SIZE) / sizeof(void*)];
++#else
+     void* holder[(272 + WC_ASYNC_DEV_SIZE) / sizeof(void*)];
++#endif
+ } WOLFSSL_RC4_KEY;
+ 
+ WOLFSSL_API void wolfSSL_RC4_set_key(WOLFSSL_RC4_KEY* key, int len,
+diff --git a/wolfssl/openssl/sha.h b/wolfssl/openssl/sha.h
+index 47320b5a22..c385993b15 100644
+--- a/wolfssl/openssl/sha.h
++++ b/wolfssl/openssl/sha.h
+@@ -52,7 +52,12 @@
+ #ifndef NO_SHA
+ typedef struct WOLFSSL_SHA_CTX {
+     /* big enough to hold wolfcrypt Sha, but check on init */
++#ifdef __CHERI_PURE_CAPABILITY__
++    /* AP36: CHERI purecap pointers are 16 bytes; double the base size. */
++    void* holder[(224 + WC_ASYNC_DEV_SIZE + CTX_SHA_HW_ADDER) / sizeof(void*)];
++#else
+     void* holder[(112 + WC_ASYNC_DEV_SIZE + CTX_SHA_HW_ADDER) / sizeof(void*)];
++#endif
+ #if defined(WOLFSSL_DEVCRYPTO_HASH) || defined(WOLFSSL_HASH_KEEP)
+     void* keephash_holder[sizeof(void*) + (2 * sizeof(unsigned int))];
+ #endif

@@ -1,0 +1,17 @@
+{
+  "name": "cheri-pit",
+  "owner": {
+    "name": "Smart Information Flow Technologies (SIFT)"
+  },
+  "metadata": {
+    "description": "The cheri-pit CHERI purecap porting plugin and its ports collection.",
+    "version": "1.0.0"
+  },
+  "plugins": [
+    {
+      "name": "cheri-pit",
+      "source": "./plugins/cheri-pit",
+      "description": "Port C/C++ projects to CHERI purecap on ARM Morello / CHERI Linux."
+    }
+  ]
+}

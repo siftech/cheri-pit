@@ -1,0 +1,1838 @@
+# cFS CHERI Purecap Patch
+# Apply with: projects/cfs/apply-patch.sh <cfs-source-dir>
+# Or apply each section manually per submodule.
+#
+# === SECTION: top-level ===
+diff --git a/sample_defs/cpu1/install_custom.cmake b/sample_defs/cpu1/install_custom.cmake
+index 04b0141..4afbb97 100644
+--- a/sample_defs/cpu1/install_custom.cmake
++++ b/sample_defs/cpu1/install_custom.cmake
+@@ -1,47 +1,16 @@
+-
+-# For the native builds, include a wrapper script to start cFS on the container.
+-if (${SIMULATION} MATCHES "^native")
+-    install(PROGRAMS ${CMAKE_CURRENT_LIST_DIR}/container-start DESTINATION cpu1)
+-endif()
+-
+-set(APP_DEFINITION_TABLE_LIST)
++# Minimal install_custom for CHERI purecap build
+ set(APP_INCLUDE_TABLE_LIST
+     $<TARGET_PROPERTY:ci_lab,INCLUDE_DIRECTORIES>
+     $<TARGET_PROPERTY:to_lab,INCLUDE_DIRECTORIES>
+     $<TARGET_PROPERTY:sample_app,INCLUDE_DIRECTORIES>
+-    $<TARGET_PROPERTY:hs,INCLUDE_DIRECTORIES>
+-    $<TARGET_PROPERTY:cf,INCLUDE_DIRECTORIES>
+-    $<TARGET_PROPERTY:md,INCLUDE_DIRECTORIES>
+-    $<TARGET_PROPERTY:mm,INCLUDE_DIRECTORIES>
+-    $<TARGET_PROPERTY:cs,INCLUDE_DIRECTORIES>
+-    $<TARGET_PROPERTY:fm,INCLUDE_DIRECTORIES>
+-    $<TARGET_PROPERTY:lc,INCLUDE_DIRECTORIES>
+-    $<TARGET_PROPERTY:sc,INCLUDE_DIRECTORIES>
+-    $<TARGET_PROPERTY:ds,INCLUDE_DIRECTORIES>
+-    $<TARGET_PROPERTY:hk,INCLUDE_DIRECTORIES>
+ )
+ 
+-if (TARGET sbn)
+-    list(APPEND APP_DEFINITION_TABLE_LIST
+-        CFS_SBN_ENABLED
+-    )
+-    list(APPEND APP_INCLUDE_TABLE_LIST
+-        $<TARGET_PROPERTY:sbn,INCLUDE_DIRECTORIES>
+-    )
+-endif()
+-
+-# specify extra include dirs for to_lab + sch_lab table builds
+ target_include_directories(to_lab.table INTERFACE ${APP_INCLUDE_TABLE_LIST})
+-target_compile_definitions(to_lab.table INTERFACE ${APP_DEFINITION_TABLE_LIST})
+ target_include_directories(sch_lab.table INTERFACE ${APP_INCLUDE_TABLE_LIST})
+-target_compile_definitions(sch_lab.table INTERFACE ${APP_DEFINITION_TABLE_LIST})
+ 
+-# An example of an alternate table load file
+ add_cfe_tables(sample_app sample_app_alt1.c)
+ add_cfe_tables(to_lab to_lab_sub_alt.c)
+ add_cfe_tables(to_lab to_lab_sub_bad.c)
+-add_cfe_tables(lc lc_def_adt-test.c)
+ 
+-# This executes the startup script generator
+ install(SCRIPT ${MISSION_DEFS}/generate_startup.cmake)
+ install(CODE "generate_cfs_startup_script(\"${TGTNAME}/${INSTALL_SUBDIR}\" ${${TGTNAME}_APPLIST})")
+diff --git a/sample_defs/default_osconfig.cmake b/sample_defs/default_osconfig.cmake
+index 9d194a4..f576bc6 100644
+--- a/sample_defs/default_osconfig.cmake
++++ b/sample_defs/default_osconfig.cmake
+@@ -36,3 +36,20 @@ set(OSAL_CONFIG_DEBUG_PRINTF TRUE)
+ 
+ # The maximum number of mutexes to support
+ set(OSAL_CONFIG_MAX_MUTEXES 40)
++
++#
++# OSAL_CONFIG_DEBUG_PERMISSIVE_MODE
++# ---------------------------------
++#
++# This native CHERI purecap port RUNS its test suite (T1/T2/T3) directly on the
++# Morello host inside an unprivileged container. The POSIX OSAL attempts to set
++# real-time scheduling parameters (SCHED_FIFO) on task creation, which requires
++# CAP_SYS_NICE / root; without it OS_API_Init() fails and EVERY OSAL functional
++# test and the core-cpu1 boot abort at startup ("Could not setschedparam in main
++# thread: Operation not permitted"). Permissive mode is the cFS-standard option
++# for exactly this scenario: it downgrades the privileged-operation failure to a
++# warning and lets OSAL initialize, so the actual functional behavior (queues,
++# semaphores, timers, files, SB, mempool) is still fully exercised. It does NOT
++# skip or weaken any test — only the RT-priority privilege check is relaxed.
++#
++set(OSAL_CONFIG_DEBUG_PERMISSIVE_MODE TRUE)
+diff --git a/sample_defs/tables/sch_lab_table.c b/sample_defs/tables/sch_lab_table.c
+index 09cf97a..5a1a631 100644
+--- a/sample_defs/tables/sch_lab_table.c
++++ b/sample_defs/tables/sch_lab_table.c
+@@ -1,94 +1,20 @@
+-/************************************************************************
+- * NASA Docket No. GSC-18,719-1, and identified as “core Flight System: Bootes”
+- *
+- * Copyright (c) 2020 United States Government as represented by the
+- * Administrator of the National Aeronautics and Space Administration.
+- * All Rights Reserved.
+- *
+- * Licensed under the Apache License, Version 2.0 (the "License"); you may
+- * not use this file except in compliance with the License. You may obtain
+- * a copy of the License at http://www.apache.org/licenses/LICENSE-2.0
+- *
+- * Unless required by applicable law or agreed to in writing, software
+- * distributed under the License is distributed on an "AS IS" BASIS,
+- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+- * See the License for the specific language governing permissions and
+- * limitations under the License.
+- ************************************************************************/
+-
+-#include "cfe_tbl_filedef.h" /* Required to obtain the CFE_TBL_FILEDEF macro definition */
++#include "cfe_tbl_filedef.h"
++#include "cfe_sb_api_typedefs.h"
+ #include "sch_lab_tbl.h"
+-#include "cfe_sb.h" /* Required to use the CFE_SB_MSGID_WRAP_VALUE macro */
+-
+-/*
+-** Include headers for message IDs here
+-*/
++#include "cfe_msgids.h"
+ #include "ci_lab_msgids.h"
+ #include "to_lab_msgids.h"
+ #include "sample_app_msgids.h"
+-#include "cf_msgids.h"
+-#include "hs_msgids.h"
+-#include "md_msgids.h"
+-#include "fm_msgids.h"
+-#include "lc_msgids.h"
+-#include "cs_msgids.h"
+-#include "mm_msgids.h"
+-#include "sc_msgids.h"
+-#include "ds_msgids.h"
+-#include "hk_msgids.h"
+-
+-#ifdef CFS_SBN_ENABLED
+-#include "sbn_msgids.h"
+-#include "sbn_msgdefs.h"
+-#endif
+-
+-/*
+-** SCH Lab schedule table
+-** When populating this table:
+-**  1. The entire table is processed (SCH_LAB_MAX_SCHEDULE_ENTRIES) but entries with a
+-**     packet rate of 0 are skipped
+-**  2. You can have commented out entries or entries with a packet rate of 0
+-**  3. If the table grows too big, increase SCH_LAB_MAX_SCHEDULE_ENTRIES
+-*/
+-
+-/* clang-format: off */
+-SCH_LAB_ScheduleTable_t SCH_TBL_Structure =
+-{
+-    .TickRate = 10,
+-    .Config   = {
+-        {CFE_SB_MSGID_WRAP_VALUE(CFE_ES_SEND_HK_MID),     40, 0}, /* every 4.0 seconds */
+-        {CFE_SB_MSGID_WRAP_VALUE(CFE_EVS_SEND_HK_MID),    42, 0}, /* every 4.2 seconds */
+-        {CFE_SB_MSGID_WRAP_VALUE(CFE_TIME_SEND_HK_MID),   44, 0}, /* every 4.4 seconds */
+-        {CFE_SB_MSGID_WRAP_VALUE(CFE_SB_SEND_HK_MID),     46, 0}, /* every 4.6 seconds */
+-        {CFE_SB_MSGID_WRAP_VALUE(CFE_TBL_SEND_HK_MID),    48, 0}, /* every 4.8 seconds */
+-        {CFE_SB_MSGID_WRAP_VALUE(CI_LAB_SEND_HK_MID),     50, 0}, /* every 5.0 seconds */
+-        {CFE_SB_MSGID_WRAP_VALUE(TO_LAB_SEND_HK_MID),     52, 0}, /* every 5.2 seconds */
+-        {CFE_SB_MSGID_WRAP_VALUE(SAMPLE_APP_SEND_HK_MID), 54, 0}, /* every 5.4 seconds */
+-        {CFE_SB_MSGID_WRAP_VALUE(CF_SEND_HK_MID),         56, 0}, /* every 5.6 seconds */
+-        {CFE_SB_MSGID_WRAP_VALUE(CF_WAKE_UP_MID),         1,  0}, /* every 0.1 seconds (example of 10 Hz packet) */
+-        {CFE_SB_MSGID_WRAP_VALUE(MD_SEND_HK_MID),         58, 0}, /* every 5.8 seconds */
+-        {CFE_SB_MSGID_WRAP_VALUE(HS_SEND_HK_MID),         60, 0}, /* every 6.0 seconds */
+-        {CFE_SB_MSGID_WRAP_VALUE(SC_SEND_HK_MID),          62, 0}, /* every 6.2 seconds */
+-        {CFE_SB_MSGID_WRAP_VALUE(SC_WAKEUP_MID),           10, 0}, /* every 1.0 seconds (example of 1 Hz packet) */
+-        {CFE_SB_MSGID_WRAP_VALUE(FM_SEND_HK_MID),          66, 0}, /* every 6.6 seconds */
+-        {CFE_SB_MSGID_WRAP_VALUE(DS_SEND_HK_MID),          68, 0}, /* every 6.8 seconds */
+-        {CFE_SB_MSGID_WRAP_VALUE(LC_SEND_HK_MID),          70, 0}, /* every 7.0 seconds */
+-        {CFE_SB_MSGID_WRAP_VALUE(CS_SEND_HK_MID),          72, 0}, /* every 7.1 seconds */
+-        {CFE_SB_MSGID_WRAP_VALUE(CS_BACKGROUND_CYCLE_MID), 5,  0}, /* every 0.5 seconds (example of 2 Hz packet) */
+-        {CFE_SB_MSGID_WRAP_VALUE(MM_SEND_HK_MID),          74, 0}, /* every 7.4 seconds */
+-        {CFE_SB_MSGID_WRAP_VALUE(HK_SEND_HK_MID),          76, 0}, /* every 7.6 seconds */
+-#ifdef CFS_SBN_ENABLED
+-        {CFE_SB_MSGID_WRAP_VALUE(SBN_CMD_MID),             46, SBN_HK_CC}, /* every 4.6 seconds (matching the SB) */
+-        {CFE_SB_MSGID_WRAP_VALUE(SBN_CMD_MID),             2, SBN_SCH_WAKEUP_CC}, /* every 0.2 seconds */
+-#endif
+-    }
+-};
+ 
+-/*
+-** The macro below identifies:
+-**    1) the data structure type to use as the table image format
+-**    2) the name of the table to be placed into the cFE Table File Header
+-**    3) a brief description of the contents of the file image
+-**    4) the desired name of the table image binary file that is cFE compatible
+-*/
+-CFE_TBL_FILEDEF(SCH_TBL_Structure, SCH_LAB.Schedule, Schedule Lab MsgID Table, sch_lab_table.tbl)
++SCH_LAB_ScheduleTable_t SCH_LAB_ScheduleTable = {.Config = {
++    {CFE_SB_MSGID_WRAP_VALUE(CFE_ES_SEND_HK_MID), 4, 0},
++    {CFE_SB_MSGID_WRAP_VALUE(CFE_EVS_SEND_HK_MID), 4, 0},
++    {CFE_SB_MSGID_WRAP_VALUE(CFE_TIME_SEND_HK_MID), 4, 0},
++    {CFE_SB_MSGID_WRAP_VALUE(CFE_SB_SEND_HK_MID), 4, 0},
++    {CFE_SB_MSGID_WRAP_VALUE(CFE_TBL_SEND_HK_MID), 4, 0},
++    {CFE_SB_MSGID_WRAP_VALUE(CI_LAB_SEND_HK_MID), 4, 0},
++    {CFE_SB_MSGID_WRAP_VALUE(TO_LAB_SEND_HK_MID), 4, 0},
++    {CFE_SB_MSGID_WRAP_VALUE(SAMPLE_APP_SEND_HK_MID), 4, 0},
++    {CFE_SB_MSGID_RESERVED, 0, 0},
++}};
++CFE_TBL_FILEDEF(SCH_LAB_ScheduleTable, SCH_LAB_APP.SCH_LAB_SchTbl, SCH Lab Schedule Table, sch_lab_table.tbl)
+diff --git a/sample_defs/tables/to_lab_sub.c b/sample_defs/tables/to_lab_sub.c
+index 54df4d0..be3e58d 100644
+--- a/sample_defs/tables/to_lab_sub.c
++++ b/sample_defs/tables/to_lab_sub.c
+@@ -1,108 +1,26 @@
+-/************************************************************************
+- * NASA Docket No. GSC-18,719-1, and identified as “core Flight System: Bootes”
+- *
+- * Copyright (c) 2020 United States Government as represented by the
+- * Administrator of the National Aeronautics and Space Administration.
+- * All Rights Reserved.
+- *
+- * Licensed under the Apache License, Version 2.0 (the "License"); you may
+- * not use this file except in compliance with the License. You may obtain
+- * a copy of the License at http://www.apache.org/licenses/LICENSE-2.0
+- *
+- * Unless required by applicable law or agreed to in writing, software
+- * distributed under the License is distributed on an "AS IS" BASIS,
+- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+- * See the License for the specific language governing permissions and
+- * limitations under the License.
+- ************************************************************************/
+-
+-/**
+- * \file
+- *  Define TO Lab CPU specific subscription table
+- */
+-
+-#include "cfe_tbl_filedef.h" /* Required to obtain the CFE_TBL_FILEDEF macro definition */
++#include "cfe_tbl_filedef.h"
+ #include "cfe_sb_api_typedefs.h"
+ #include "to_lab_tbl.h"
+-
+-/*
+-** Add the proper include file for the message IDs below
+-*/
+-
+-/*
+-** Common CFS app includes below are commented out
+-*/
+ #include "cfe_msgids.h"
+ #include "to_lab_msgids.h"
+ #include "ci_lab_msgids.h"
+-
+ #include "sample_app_msgids.h"
+-#include "cf_msgids.h"
+-#include "hs_msgids.h"
+-#include "md_msgids.h"
+-#include "fm_msgids.h"
+-#include "lc_msgids.h"
+-#include "cs_msgids.h"
+-#include "mm_msgids.h"
+-#include "sc_msgids.h"
+-#include "ds_msgids.h"
+-#include "hk_msgids.h"
+-
+-#ifdef CFS_SBN_ENABLED
+-#include "sbn_msgids.h"
+-#endif
+-
+-/* clang-format: off */
+-TO_LAB_Subs_t TO_LAB_Subs =
+-{
+-    .Subs = {
+-        /* CFS App Subscriptions */
+-        {CFE_SB_MSGID_WRAP_VALUE(TO_LAB_HK_TLM_MID),          {0, 0}, 1},
+-        {CFE_SB_MSGID_WRAP_VALUE(TO_LAB_DATA_TYPES_MID),      {0, 0}, 1},
+-        {CFE_SB_MSGID_WRAP_VALUE(CI_LAB_HK_TLM_MID),          {0, 0}, 1},
+-
+-        /* cFE Core subscriptions */
+-        {CFE_SB_MSGID_WRAP_VALUE(CFE_ES_HK_TLM_MID),          {0, 0}, 1},
+-        {CFE_SB_MSGID_WRAP_VALUE(CFE_EVS_HK_TLM_MID),         {0, 0}, 1},
+-        {CFE_SB_MSGID_WRAP_VALUE(CFE_SB_HK_TLM_MID),          {0, 0}, 1},
+-        {CFE_SB_MSGID_WRAP_VALUE(CFE_TBL_HK_TLM_MID),         {0, 0}, 1},
+-        {CFE_SB_MSGID_WRAP_VALUE(CFE_TIME_HK_TLM_MID),        {0, 0}, 1},
+-        {CFE_SB_MSGID_WRAP_VALUE(CFE_TIME_DIAG_TLM_MID),      {0, 0}, 1},
+-        {CFE_SB_MSGID_WRAP_VALUE(CFE_SB_STATS_TLM_MID),       {0, 0}, 1},
+-        {CFE_SB_MSGID_WRAP_VALUE(CFE_TBL_REG_TLM_MID),        {0, 0}, 1},
+-        {CFE_SB_MSGID_WRAP_VALUE(CFE_EVS_LONG_EVENT_MSG_MID), {0, 0}, 16},
+-        {CFE_SB_MSGID_WRAP_VALUE(CFE_ES_APP_TLM_MID),         {0, 0}, 1},
+-        {CFE_SB_MSGID_WRAP_VALUE(CFE_ES_MEMSTATS_TLM_MID),    {0, 0}, 1},
+-
+-        /* Other CFS apps */
+-        {CFE_SB_MSGID_WRAP_VALUE(SAMPLE_APP_HK_TLM_MID), {0, 0}, 1},
+-        {CFE_SB_MSGID_WRAP_VALUE(CF_HK_TLM_MID),         {0, 0}, 1},
+-        {CFE_SB_MSGID_WRAP_VALUE(CF_EOT_TLM_MID),        {0, 0}, 1},
+-        {CFE_SB_MSGID_WRAP_VALUE(CF_CH0_TX_MID),        {0, 0}, 5},
+-        {CFE_SB_MSGID_WRAP_VALUE(CF_CH1_TX_MID),        {0, 0}, 5},
+-        {CFE_SB_MSGID_WRAP_VALUE(MD_HK_TLM_MID),         {0, 0}, 1},
+-        {CFE_SB_MSGID_WRAP_VALUE(HS_HK_TLM_MID),         {0, 0}, 1},
+-        {CFE_SB_MSGID_WRAP_VALUE(HK_HK_TLM_MID),         {0, 0}, 1},
+-        {CFE_SB_MSGID_WRAP_VALUE(MM_HK_TLM_MID),         {0, 0}, 1},
+-        {CFE_SB_MSGID_WRAP_VALUE(SC_HK_TLM_MID),         {0, 0}, 1},
+-        {CFE_SB_MSGID_WRAP_VALUE(FM_HK_TLM_MID),         {0, 0}, 1},
+-        {CFE_SB_MSGID_WRAP_VALUE(FM_FILE_INFO_TLM_MID),  {0, 0}, 1},
+-        {CFE_SB_MSGID_WRAP_VALUE(FM_DIR_LIST_TLM_MID),   {0, 0}, 1},
+-        {CFE_SB_MSGID_WRAP_VALUE(FM_OPEN_FILES_TLM_MID), {0, 0}, 1},
+-        {CFE_SB_MSGID_WRAP_VALUE(FM_MONITOR_TLM_MID),    {0, 0}, 1},
+-        {CFE_SB_MSGID_WRAP_VALUE(DS_HK_TLM_MID),         {0, 0}, 1},
+-        {CFE_SB_MSGID_WRAP_VALUE(LC_HK_TLM_MID),         {0, 0}, 1},
+-        {CFE_SB_MSGID_WRAP_VALUE(CS_HK_TLM_MID),         {0, 0}, 1},
+-#ifdef CFS_SBN_ENABLED
+-        {CFE_SB_MSGID_WRAP_VALUE(SBN_HK_TLM_MID),         {0, 0}, 1},
+-        {CFE_SB_MSGID_WRAP_VALUE(SBN_HKNET_TLM_MID),      {0, 0}, 1},
+-        {CFE_SB_MSGID_WRAP_VALUE(SBN_HKPEER_TLM_MID),     {0, 0}, 1},
+-        {CFE_SB_MSGID_WRAP_VALUE(SBN_HKMYSUBS_TLM_MID),   {0, 0}, 1},
+-        {CFE_SB_MSGID_WRAP_VALUE(SBN_HKPEERSUBS_TLM_MID), {0, 0}, 1},
+-#endif
+-        /* TO_UNUSED entry to mark the end of valid MsgIds */
+-        {CFE_SB_MSGID_RESERVED, {0, 0}, 0}
+-    }
+-};
+ 
+-CFE_TBL_FILEDEF(TO_LAB_Subs, TO_LAB.Subscriptions, TO Lab Sub Tbl, to_lab_sub.tbl)
++TO_LAB_Subs_t TO_LAB_Subs = {.Subs = {
++    {CFE_SB_MSGID_WRAP_VALUE(CFE_ES_HK_TLM_MID), {0}, 4},
++    {CFE_SB_MSGID_WRAP_VALUE(CFE_EVS_HK_TLM_MID), {0}, 4},
++    {CFE_SB_MSGID_WRAP_VALUE(CFE_SB_HK_TLM_MID), {0}, 4},
++    {CFE_SB_MSGID_WRAP_VALUE(CFE_TBL_HK_TLM_MID), {0}, 4},
++    {CFE_SB_MSGID_WRAP_VALUE(CFE_TIME_HK_TLM_MID), {0}, 4},
++    {CFE_SB_MSGID_WRAP_VALUE(CFE_TIME_DIAG_TLM_MID), {0}, 4},
++    {CFE_SB_MSGID_WRAP_VALUE(CFE_SB_STATS_TLM_MID), {0}, 4},
++    {CFE_SB_MSGID_WRAP_VALUE(CFE_TBL_REG_TLM_MID), {0}, 4},
++    {CFE_SB_MSGID_WRAP_VALUE(CFE_EVS_LONG_EVENT_MSG_MID), {0}, 32},
++    {CFE_SB_MSGID_WRAP_VALUE(CFE_ES_APP_TLM_MID), {0}, 4},
++    {CFE_SB_MSGID_WRAP_VALUE(CFE_ES_MEMSTATS_TLM_MID), {0}, 4},
++    {CFE_SB_MSGID_WRAP_VALUE(TO_LAB_HK_TLM_MID), {0}, 4},
++    {CFE_SB_MSGID_WRAP_VALUE(CI_LAB_HK_TLM_MID), {0}, 4},
++    {CFE_SB_MSGID_WRAP_VALUE(SAMPLE_APP_HK_TLM_MID), {0}, 4},
++    {CFE_SB_MSGID_RESERVED, {0}, 0},
++}};
++CFE_TBL_FILEDEF(TO_LAB_Subs, TO_LAB_APP.TO_LAB_Subs, TO Lab Sub Tbl, to_lab_sub.tbl)
+diff --git a/sample_defs/targets.cmake b/sample_defs/targets.cmake
+index 736b14f..e390b2e 100644
+--- a/sample_defs/targets.cmake
++++ b/sample_defs/targets.cmake
+@@ -1,149 +1,12 @@
+-######################################################################
+-#
+-# Master config file for cFS target boards
+-#
+-# This file indicates the architecture and configuration of the
+-# target boards that will run core flight software.
+-#
+-# The following variables are defined per board, where <cpuname>
+-# is a specific name within MISSION_CPUNAMES list:
+-#
+-#  MISSION_CPUNAMES : list of user-friendly cpu names.  Should be simple
+-#       words with no punctuation.  This MUST be specified.
+-#  <cpuname>_PROCESSORID : numerical identifier for the processor
+-#  <cpuname>_APPLIST : list of applications to build and install on the CPU.
+-#       These are built as dynamically-loaded applications and installed
+-#       as files in the non-volatile storage of the target, and loaded
+-#       at runtime via the startup script or commands.
+-#  <cpuname>_STATIC_APPLIST : list of applications to build and statically
+-#       link with the CFE executable.  This is similar to the "APPLIST"
+-#       except the application is built with STATIC linkage, and it is
+-#       included directly when linking the CFE core executable itself.
+-#       No separate application file is generated for these apps.
+-#  <cpuname>_STATIC_SYMLIST : list of symbols to include in the OSAL static
+-#       symbol lookup table.  Each entry is a comma-separated pair containing
+-#       the symbol name and virtual module/app name, such as
+-#           My_C_Function_Name,MY_APP
+-#       The first item must be a publicly-exposed C symbol name available to
+-#       the linker at static link time, generally the entry point/main function
+-#       of the module or library (see STATIC_APPLIST).  The second item is the
+-#       module name that should match the name used in the CFE startup script
+-#       (4th parameter).
+-#       IMPORTANT:  For this to work, the OS_STATIC_LOADER configuration option
+-#       must be specified in the osconfig.h for that CPU.
+-#  <cpuname>_PSP_MODULELIST : additional PSP "modules" to link into the
+-#       CFE executable for this target.  These can be device drivers or
+-#       other bits of modular PSP functionality that provide I/O or other
+-#       low level functions.
+-#  <cpuname>_FILELIST : list of extra files to copy onto the target.  No
+-#       modifications of the file will be made.  In order to differentiate
+-#       between different versions of files with the same name, priority
+-#       will be given to a file named <cpuname>_<filename> to be installed
+-#       as simply <filename> on that cpu (prefix will be removed).  These
+-#       files are intended to be copied to the non-volatile storage on the
+-#       target for use during runtime.
+-#  <cpuname>_EMBED_FILELIST : list of extra files which are to be converted
+-#       into data arrays and linked with/embedded into the CFE executable,
+-#       so the content of the files can be available at runtime on systems
+-#       that do not have run time non-volatile storage.  The format of each
+-#       list entry is a comma-separated pair of variable and file name:
+-#            VARIABLE_NAME,FILE_NAME
+-#       The binary contents of the file will subsequently be available as:
+-#            extern const char VARIABLE_NAME_DATA[] and
+-#            extern const unsigned long VARIABLE_NAME_SIZE
+-#       The same prefix-based filename mapping as used on FILELIST is also
+-#       employed here, allowing CPU-specific data files to be used.
+-#  <cpuname>_SYSTEM : the toolchain to use for building all code.  This
+-#       will map to a CMake toolchain file called "toolchain-<ZZZ>"
+-#       If not specified then it will default to "cpu<x>" so that
+-#       each CPU will have a dedicated toolchain file and no objects
+-#       will be shared across CPUs.
+-#       Otherwise any code built using the same toolchain may be
+-#       copied to multiple CPUs for more efficient builds.
+-#  <cpuname>_PLATFORM : configuration for the CFE core to use for this
+-#       cpu.  This determines the cfe_platform_cfg.h to use during the
+-#       build.  Multiple files/components may be concatenated together
+-#       allowing the config to be generated in a modular fashion.  If
+-#       not specified then it will be assumed as "default <cpuname>".
+-#
+-
+-# The MISSION_NAME will be compiled into the target build data structure
+-# as well as being passed to "git describe" to filter the tags when building
+-# the version string.
++# cFS CHERI purecap target configuration
+ SET(MISSION_NAME "SampleMission")
+-
+-# SPACECRAFT_ID gets compiled into the build data structure and the PSP may use it.
+-# should be an integer.
+ SET(SPACECRAFT_ID 0x42)
+ 
+-# The "MISSION_CORE_MODULES" will be built and statically linked as part
+-# of the CFE core executable on every target.  These can be used to amend
+-# or override parts of the CFE core on a mission-specific basis.
+-#list(APPEND MISSION_CORE_MODULES mymodule)
+-
+-# The "MISSION_GLOBAL_APPLIST" is a set of apps/libs that will be built
+-# for every defined target.  These are built as dynamic modules
+-# and must be loaded explicitly via startup script or command.
+-# This list is effectively appended to every TGTx_APPLIST in targets.cmake.
+-# Example:
++# Global apps (loaded on ALL cpus)
+ list(APPEND MISSION_GLOBAL_APPLIST sample_app sample_lib)
+ 
+-LIST(APPEND MISSION_GLOBAL_APPLIST cf)
+-LIST(APPEND MISSION_GLOBAL_APPLIST hs)
+-LIST(APPEND MISSION_GLOBAL_APPLIST md)
+-LIST(APPEND MISSION_GLOBAL_APPLIST mm)
+-LIST(APPEND MISSION_GLOBAL_APPLIST cs)
+-LIST(APPEND MISSION_GLOBAL_APPLIST fm)
+-LIST(APPEND MISSION_GLOBAL_APPLIST lc)
+-LIST(APPEND MISSION_GLOBAL_APPLIST sc)
+-LIST(APPEND MISSION_GLOBAL_APPLIST ds)
+-LIST(APPEND MISSION_GLOBAL_APPLIST hk)
+-
+-# Some apps do not have EDS support yet.
+-# These should not be included by default when building with EDS.
+-if (NOT CFE_EDS_ENABLED AND SIMULATION STREQUAL "native")
+-    LIST(APPEND MISSION_GLOBAL_APPLIST sbn)
+-    LIST(APPEND MISSION_GLOBAL_APPLIST sbn_udp)
+-    LIST(APPEND MISSION_GLOBAL_APPLIST sbn_f_remap)
+-endif()
+-
+-# The "MISSION_GLOBAL_STATIC_APPLIST" is similar to MISSION_GLOBAL_APPLIST
+-# but the apps are statically linked.
+-# This list is effectively appended to every TGTx_STATIC_APPLIST in targets.cmake.
+-# Example:
+-#   list(APPEND MISSION_GLOBAL_STATIC_APPLIST my_static_app)
+-
+-# FT_INSTALL_SUBDIR indicates where the black box test data files (lua scripts) should
+-# be copied during the install process.
+-SET(FT_INSTALL_SUBDIR "host/functional-test")
+-
+-# Each target board can have its own HW arch selection and set of included apps
++# Single CPU target using the Morello purecap toolchain
+ SET(MISSION_CPUNAMES cpu1)
+-
+-# Skip cpu2 on the pc686_rtems5 configuration, as it becomes a resource drain
+-# (the images on this configuration are much larger)
+-if (NOT SIMULATION STREQUAL "i686-rtems5")
+-    list(APPEND MISSION_CPUNAMES cpu2)
+-endif ()
+-
+-# The "cpu1" is a contrived example of a main processor, running
+-# all the CFS apps.  RISCV-64 is selected as the platform
+-# to line up with expectations of next-gen flight hardware.
+ SET(cpu1_PROCESSORID 1)
+-SET(cpu1_APPLIST ci_lab to_lab sch_lab)
+-SET(cpu1_SYSTEM riscv64-poky-linux)
+-
+-# The "cpu2" is a contrived example of a helper system,
+-# using a big-endian processor by default.  This emulates
+-# a heterogeneous deployment where a big- and little-
+-# endian processor must work together in the same system.
+-SET(cpu2_PROCESSORID 2)
+-SET(cpu2_APPLIST ci_lab to_lab sch_lab)
+-SET(cpu2_SYSTEM mips32r2-poky-linux)
+-
+-# the EDS build always uses runtime mids, so in this configuration
+-# we can save a lot of resources by sharing the same platform config
+-if (CFE_EDS_ENABLED)
+-   set(cpu1_PLATFORM default)
+-   set(cpu2_PLATFORM default)
+-endif (CFE_EDS_ENABLED)
++SET(cpu1_APPLIST ci_lab to_lab sch_lab cf cs ds fm hk hs lc md mm sbn sbn_f_remap sbn_udp)
++SET(cpu1_SYSTEM "morello-purecap")
+# === SECTION: NEW FILE sample_defs/toolchain-morello-purecap.cmake ===
+diff --git a/sample_defs/toolchain-morello-purecap.cmake b/sample_defs/toolchain-morello-purecap.cmake
+new file mode 100644
+index 0000000..3a23861
+--- /dev/null
++++ b/sample_defs/toolchain-morello-purecap.cmake
+@@ -0,0 +1,73 @@
++#
++# cFS CHERI Purecap Toolchain — ARM Morello / CHERI Linux (musl)
++#
++# This toolchain file targets the CHERI purecap ABI on ARM Morello,
++# using the Morello LLVM/Clang toolchain with musl as the C library.
++#
++# Usage:
++#   Set cpu1_SYSTEM to "morello-purecap" in your targets.cmake so that
++#   the cFS build infrastructure picks up toolchain-morello-purecap.cmake
++#   from the sample_defs (or MISSION_DEFS) directory.
++#
++# Or invoke directly:
++#   cmake -DCMAKE_TOOLCHAIN_FILE=<path>/morello-purecap-toolchain.cmake ...
++#
++
++# Cross-compilation target
++set(CMAKE_SYSTEM_NAME       Linux)
++set(CMAKE_SYSTEM_PROCESSOR  aarch64)
++set(CMAKE_SYSTEM_VERSION    1)
++
++# Tell CMake this IS a cross compile — do not run executables
++set(CMAKE_CROSSCOMPILING TRUE)
++
++# ---- Morello CHERI Purecap Compiler ----
++
++set(CMAKE_C_COMPILER   "/morello/llvm/bin/clang")
++set(CMAKE_CXX_COMPILER "/morello/llvm/bin/clang++")
++set(CMAKE_AR           "/morello/llvm/bin/llvm-ar")
++set(CMAKE_RANLIB       "/morello/llvm/bin/llvm-ranlib")
++set(CMAKE_NM           "/morello/llvm/bin/llvm-nm")
++set(CMAKE_STRIP        "/morello/llvm/bin/llvm-strip")
++set(CMAKE_OBJDUMP      "/morello/llvm/bin/llvm-objdump")
++set(CMAKE_OBJCOPY      "/morello/llvm/bin/llvm-objcopy")
++
++# ---- Mandatory CHERI Purecap Flags ----
++# All six flags are required for a valid purecap binary:
++#   --target, -march, -mabi, --sysroot, -rtlib, -fuse-ld
++
++set(MORELLO_TARGET   "aarch64-linux-musl_purecap")
++set(MORELLO_SYSROOT  "/morello/musl")
++set(MORELLO_RTLIB    "compiler-rt")
++
++set(CHERI_COMMON_FLAGS "--target=${MORELLO_TARGET} -march=morello -mabi=purecap --sysroot=${MORELLO_SYSROOT} -rtlib=${MORELLO_RTLIB} -Wno-unknown-warning-option -Wno-newline-eof")
++set(CHERI_WARN_FLAGS   "-Wcheri -Wcheri-capability-misuse -Wcheri-provenance")
++set(CHERI_LINK_FLAGS   "-fuse-ld=lld ${CHERI_COMMON_FLAGS}")
++
++set(CMAKE_C_FLAGS_INIT   "${CHERI_COMMON_FLAGS} ${CHERI_WARN_FLAGS}")
++set(CMAKE_CXX_FLAGS_INIT "${CHERI_COMMON_FLAGS} ${CHERI_WARN_FLAGS}")
++
++set(CMAKE_EXE_LINKER_FLAGS_INIT    "${CHERI_LINK_FLAGS}")
++set(CMAKE_SHARED_LINKER_FLAGS_INIT "${CHERI_LINK_FLAGS}")
++set(CMAKE_MODULE_LINKER_FLAGS_INIT "${CHERI_LINK_FLAGS}")
++
++# Skip compiler checks — the Morello Clang cannot produce host-runnable binaries
++set(CMAKE_C_COMPILER_WORKS   TRUE)
++set(CMAKE_CXX_COMPILER_WORKS TRUE)
++
++# Sysroot for find commands
++set(CMAKE_SYSROOT "${MORELLO_SYSROOT}")
++set(CMAKE_FIND_ROOT_PATH "${MORELLO_SYSROOT}")
++
++# Search for programs in the host directories (cmake, etc.)
++set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
++
++# Search for libraries and headers only in the sysroot
++set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
++set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
++
++# ---- cFS / OSAL Specific Configuration ----
++# These are required by the cFS CMake infrastructure (arch_build.cmake)
++
++set(CFE_SYSTEM_PSPNAME "pc-linux")
++set(OSAL_SYSTEM_OSTYPE "posix")
+# === SECTION: osal ===
+diff --git a/osal/src/os/posix/inc/os-impl-queues.h b/src/os/posix/inc/os-impl-queues.h
+index 12caf5ff..eb9656a3 100644
+--- a/osal/src/os/posix/inc/os-impl-queues.h
++++ b/osal/src/os/posix/inc/os-impl-queues.h
+@@ -27,12 +27,40 @@
+ #define OS_IMPL_QUEUES_H
+ 
+ #include "osconfig.h"
+-#include <mqueue.h>
++#include <pthread.h>
++#include <stdbool.h>
++#include <stddef.h>
+ 
+-/* queues */
++/*
++ * In-process message queue backend (CHERI purecap, AP05).
++ *
++ * cFS "tasks" are POSIX threads inside a SINGLE process, so message queues do
++ * not require a kernel IPC object.  The upstream POSIX backend used a kernel
++ * POSIX message queue (mq_open/mq_timedsend/mq_receive).  On CHERI purecap the
++ * kernel mqueue data path copies the message payload through kernel memory,
++ * which STRIPS capability tags: cFE SB ships a live CFE_SB_BufferD_t* (a tagged
++ * capability) through the queue, so after a kernel round-trip the receiver would
++ * fault (CHERITAG, si_code 0xa) on the first dereference.
++ *
++ * The replacement is a thread-safe in-process ring buffer guarded by a mutex
++ * and a condition variable.  The message bytes are copied with memcpy over
++ * capability-aligned (sizeof(void *) == 16) per-slot storage, which preserves
++ * the full capability (tag + bounds + permissions) intra-process.  This also
++ * removes the /dev/mqueue kernel dependency at test time.
++ */
+ typedef struct
+ {
+-    mqd_t id;
++    bool            is_active;   /**< Whether this record holds a live queue     */
++    pthread_mutex_t mutex;       /**< Protects all fields below                   */
++    pthread_cond_t  cond;        /**< Signaled when a message becomes available   */
++    char           *buffer;      /**< max_depth * slot_stride bytes (16-aligned)  */
++    size_t         *msg_length;  /**< Stored byte length of each occupied slot    */
++    size_t          slot_stride; /**< Per-slot byte stride (max_size rounded up)  */
++    size_t          max_size;    /**< Max message size (from OS_QueueCreate)      */
++    size_t          max_depth;   /**< Max number of messages                      */
++    size_t          count;       /**< Current number of messages queued           */
++    size_t          head;        /**< Slot index of the next message to read      */
++    size_t          tail;        /**< Slot index of the next slot to write        */
+ } OS_impl_queue_internal_record_t;
+ 
+ /* Tables where the OS object information is stored */
+diff --git a/osal/src/os/posix/src/os-impl-queues.c b/src/os/posix/src/os-impl-queues.c
+index 562abebb..a02e21d7 100644
+--- a/osal/src/os/posix/src/os-impl-queues.c
++++ b/osal/src/os/posix/src/os-impl-queues.c
+@@ -37,6 +37,23 @@
+ /* Tables where the OS object information is stored */
+ OS_impl_queue_internal_record_t OS_impl_queue_table[OS_MAX_QUEUES];
+ 
++/*
++ * Round a message size up to the CHERI capability size (sizeof(void *) == 16
++ * under purecap, 8 on conventional LP64).  Each ring-buffer slot begins on a
++ * capability boundary so that a memcpy of a full capability payload (e.g. the
++ * CFE_SB_BufferD_t* that cFE SB ships through the queue) preserves its tag.
++ */
++static inline size_t OS_Posix_QueueSlotRoundUp(size_t n)
++{
++    size_t align = sizeof(void *);
++
++    if (n < align)
++    {
++        n = align;
++    }
++    return (n + (align - 1)) & ~(align - 1);
++}
++
+ /****************************************************************************************
+                                 MESSAGE QUEUE API
+  ***************************************************************************************/
+@@ -52,21 +69,10 @@ int32 OS_Posix_QueueAPI_Impl_Init(void)
+     memset(OS_impl_queue_table, 0, sizeof(OS_impl_queue_table));
+ 
+     /*
+-     * Automatic truncation is dependent on the OSAL_CONFIG_DEBUG_PERMISSIVE_MODE compile-time define - so
+-     * creating a too-large message queue on a target without OSAL_CONFIG_DEBUG_PERMISSIVE_MODE will fail
+-     * with an OS error as intended.
+-     */
+-#ifdef OSAL_CONFIG_DEBUG_PERMISSIVE_MODE
+-    /*
+-     * Use the BSP-provided limit
+-     */
+-    POSIX_GlobalVars.TruncateQueueDepth = OS_BSP_Global.MaxQueueDepth;
+-#else
+-    /*
+-     * Initialize this to zero to indicate no limit
++     * The in-process ring-buffer backend has no kernel-imposed depth limit, so
++     * there is nothing to truncate.  Retain the field for source compatibility.
+      */
+     POSIX_GlobalVars.TruncateQueueDepth = OSAL_BLOCKCOUNT_C(0);
+-#endif
+ 
+     return OS_SUCCESS;
+ }
+@@ -79,77 +85,70 @@ int32 OS_Posix_QueueAPI_Impl_Init(void)
+  *-----------------------------------------------------------------*/
+ int32 OS_QueueCreate_Impl(const OS_object_token_t *token, uint32 flags)
+ {
+-    int                              return_code;
+-    mqd_t                            queueDesc;
+-    struct mq_attr                   queueAttr;
+-    char                             name[OS_MAX_API_NAME * 2];
+     OS_impl_queue_internal_record_t *impl;
+     OS_queue_internal_record_t      *queue;
++    size_t                           depth;
++    size_t                           stride;
+ 
+     impl  = OS_OBJECT_TABLE_GET(OS_impl_queue_table, *token);
+     queue = OS_OBJECT_TABLE_GET(OS_queue_table, *token);
+ 
+-    /* set queue attributes */
+-    memset(&queueAttr, 0, sizeof(queueAttr));
+-    queueAttr.mq_maxmsg  = queue->max_depth;
+-    queueAttr.mq_msgsize = queue->max_size;
++    memset(impl, 0, sizeof(*impl));
+ 
+-    /*
+-     * The "TruncateQueueDepth" indicates a soft limit to the size of a queue.
+-     * If nonzero, anything larger than this will be silently truncated
+-     * (Supports running applications as non-root)
+-     */
+-    if (POSIX_GlobalVars.TruncateQueueDepth > 0 && POSIX_GlobalVars.TruncateQueueDepth < queueAttr.mq_maxmsg)
++    depth = (size_t)queue->max_depth;
++    if (depth == 0)
+     {
+-        queueAttr.mq_maxmsg = POSIX_GlobalVars.TruncateQueueDepth;
++        depth = 1;
+     }
++    stride = OS_Posix_QueueSlotRoundUp(queue->max_size);
+ 
+     /*
+-    ** Construct the queue name:
+-    ** The name will consist of "/<process_id>.queue_name"
+-    */
+-    snprintf(name, sizeof(name), "/%d.%s", (int)getpid(), queue->queue_name);
+-
+-    /*
+-     ** create message queue
++     * Slot storage is allocated by malloc(), which on CHERI purecap returns
++     * capability-aligned (16-byte) memory; combined with the capability-rounded
++     * stride, every slot starts on a capability boundary.
+      */
+-    queueDesc = mq_open(name, O_CREAT | O_RDWR, 0666, &queueAttr);
+-    if (queueDesc == (mqd_t)(-1))
++    impl->buffer     = malloc(depth * stride);
++    impl->msg_length = malloc(depth * sizeof(size_t));
++    if (impl->buffer == NULL || impl->msg_length == NULL)
+     {
+-        OS_DEBUG("OS_QueueCreate Error. errno = %d (%s)\n", errno, strerror(errno));
+-        if (errno == EINVAL)
+-        {
+-            OS_DEBUG("Your queue depth may be too large for the\n");
+-            OS_DEBUG("OS to handle. Please check the msg_max\n");
+-            OS_DEBUG("parameter located in /proc/sys/fs/mqueue/msg_max\n");
+-            OS_DEBUG("on your Linux file system and raise it if you\n");
+-            OS_DEBUG(" need to or run as root\n");
+-        }
+-        return_code = OS_ERROR;
++        OS_DEBUG("OS_QueueCreate Error: unable to allocate queue storage\n");
++        free(impl->buffer);
++        free(impl->msg_length);
++        impl->buffer     = NULL;
++        impl->msg_length = NULL;
++        return OS_ERROR;
+     }
+-    else
++
++    if (pthread_mutex_init(&impl->mutex, NULL) != 0)
+     {
+-        impl->id    = queueDesc;
+-        return_code = OS_SUCCESS;
++        OS_DEBUG("OS_QueueCreate Error: pthread_mutex_init failed\n");
++        free(impl->buffer);
++        free(impl->msg_length);
++        impl->buffer     = NULL;
++        impl->msg_length = NULL;
++        return OS_ERROR;
++    }
+ 
+-        /*
+-         * Unlink the queue right now --
+-         * queues have kernel persistence and if we do a lot of restarts (i.e. during debugging)
+-         * a lot of stale message queues will collect in the system.  It is OK to unlink right now
+-         * as this only affects the ability of another process to open the same queue, but we do
+-         * not need that to happen anyway.
+-         */
+-        if (mq_unlink(name) != 0)
+-        {
+-            OS_DEBUG("OS_QueueDelete Error during mq_unlink(). errno = %d (%s)\n", errno, strerror(errno));
+-            /* Note - since the queue is already closed, we cannot really handle this failure gracefully,
+-             * The queue is no longer usable so we can't return an error and go back to the way things were.
+-             * In this case we need to return OS_SUCCESS so the rest of the entry will be cleaned up.
+-             */
+-        }
++    if (pthread_cond_init(&impl->cond, NULL) != 0)
++    {
++        OS_DEBUG("OS_QueueCreate Error: pthread_cond_init failed\n");
++        pthread_mutex_destroy(&impl->mutex);
++        free(impl->buffer);
++        free(impl->msg_length);
++        impl->buffer     = NULL;
++        impl->msg_length = NULL;
++        return OS_ERROR;
+     }
+ 
+-    return return_code;
++    impl->slot_stride = stride;
++    impl->max_size    = queue->max_size;
++    impl->max_depth   = depth;
++    impl->count       = 0;
++    impl->head        = 0;
++    impl->tail        = 0;
++    impl->is_active   = true;
++
++    return OS_SUCCESS;
+ }
+ 
+ /*----------------------------------------------------------------
+@@ -160,23 +159,20 @@ int32 OS_QueueCreate_Impl(const OS_object_token_t *token, uint32 flags)
+  *-----------------------------------------------------------------*/
+ int32 OS_QueueDelete_Impl(const OS_object_token_t *token)
+ {
+-    int32                            return_code;
+     OS_impl_queue_internal_record_t *impl;
+ 
+     impl = OS_OBJECT_TABLE_GET(OS_impl_queue_table, *token);
+ 
+-    /* Try to delete and unlink the queue */
+-    if (mq_close(impl->id) != 0)
+-    {
+-        OS_DEBUG("OS_QueueDelete Error during mq_close(). errno = %d (%s)\n", errno, strerror(errno));
+-        return_code = OS_ERROR;
+-    }
+-    else
+-    {
+-        return_code = OS_SUCCESS;
+-    }
++    pthread_cond_destroy(&impl->cond);
++    pthread_mutex_destroy(&impl->mutex);
+ 
+-    return return_code;
++    free(impl->buffer);
++    free(impl->msg_length);
++    impl->buffer     = NULL;
++    impl->msg_length = NULL;
++    impl->is_active  = false;
++
++    return OS_SUCCESS;
+ }
+ 
+ /*----------------------------------------------------------------
+@@ -188,91 +184,80 @@ int32 OS_QueueDelete_Impl(const OS_object_token_t *token)
+ int32 OS_QueueGet_Impl(const OS_object_token_t *token, void *data, size_t size, size_t *size_copied, int32 timeout)
+ {
+     int32                            return_code;
+-    ssize_t                          sizeCopied;
+     struct timespec                  ts;
+     OS_impl_queue_internal_record_t *impl;
++    char                            *slot;
++    size_t                           msg_len;
+ 
+     impl = OS_OBJECT_TABLE_GET(OS_impl_queue_table, *token);
+ 
+-    /*
+-     ** Read the message queue for data
+-     */
+-    sizeCopied = -1;
+-    if (timeout == OS_PEND)
+-    {
+-        /*
+-         ** A signal can interrupt the mq_receive call, so the call has to be done with
+-         ** a loop
+-         */
+-        do
+-        {
+-            sizeCopied = mq_receive(impl->id, data, size, NULL);
+-        } while (sizeCopied < 0 && errno == EINTR);
+-    }
+-    else
+-    {
+-        /*
+-         * NOTE - a prior implementation of OS_CHECK would check the mq_attr for a nonzero depth
+-         * and then call mq_receive().  This is insufficient since another thread might do the same
+-         * thing at the same time in which case one thread will read and the other will block.
+-         *
+-         * Calling mq_timedreceive with a zero timeout effectively does the same thing in the typical
+-         * case, but for the case where two threads do a simultaneous read, one will get the message
+-         * while the other will NOT block (as expected).
+-         */
+-        if (timeout == OS_CHECK)
+-        {
+-            memset(&ts, 0, sizeof(ts));
+-        }
+-        else
+-        {
+-            OS_Posix_CompAbsDelayTime(timeout, &ts);
+-        }
+-
+-        /*
+-         ** If the mq_timedreceive call is interrupted by a system call or signal,
+-         ** call it again.
+-         */
+-        do
+-        {
+-            sizeCopied = mq_timedreceive(impl->id, data, size, NULL, &ts);
+-        } while (timeout != OS_CHECK && sizeCopied < 0 && errno == EINTR);
++    return_code  = OS_SUCCESS;
++    *size_copied = OSAL_SIZE_C(0);
+ 
+-    } /* END timeout */
++    pthread_mutex_lock(&impl->mutex);
+ 
+-    /* Figure out the return code */
+-    if (sizeCopied == -1)
++    if (impl->count == 0)
+     {
+-        *size_copied = OSAL_SIZE_C(0);
+-
+-        /* Map the system errno to the most appropriate OSAL return code */
+-        if (errno == EMSGSIZE)
+-        {
+-            return_code = OS_QUEUE_INVALID_SIZE;
+-        }
+-        else if (timeout == OS_PEND || errno != ETIMEDOUT)
++        if (timeout == OS_CHECK)
+         {
+-            /* OS_PEND was supposed to pend forever until a message arrived
+-             * so something else is wrong.  Otherwise, at this point the only
+-             * "acceptable" errno is TIMEDOUT for the other cases.
+-             */
+-            return_code = OS_ERROR;
++            return_code = OS_QUEUE_EMPTY;
+         }
+-        else if (timeout == OS_CHECK)
++        else if (timeout == OS_PEND)
+         {
+-            return_code = OS_QUEUE_EMPTY;
++            /* Block until a message arrives; re-check guards against spurious wakeups. */
++            while (impl->count == 0)
++            {
++                pthread_cond_wait(&impl->cond, &impl->mutex);
++            }
+         }
+         else
+         {
+-            return_code = OS_QUEUE_TIMEOUT;
++            /*
++             * Compute the absolute deadline ONCE (CLOCK_REALTIME, matching the
++             * default pthread_cond attributes) so spurious wakeups do not extend
++             * the caller-requested timeout.
++             */
++            OS_Posix_CompAbsDelayTime((uint32)timeout, &ts);
++            while (impl->count == 0)
++            {
++                if (pthread_cond_timedwait(&impl->cond, &impl->mutex, &ts) == ETIMEDOUT)
++                {
++                    break;
++                }
++            }
++            if (impl->count == 0)
++            {
++                return_code = OS_QUEUE_TIMEOUT;
++            }
+         }
+     }
+-    else
++
++    if (return_code == OS_SUCCESS)
+     {
+-        *size_copied = OSAL_SIZE_C(sizeCopied);
+-        return_code  = OS_SUCCESS;
++        slot    = impl->buffer + (impl->head * impl->slot_stride);
++        msg_len = impl->msg_length[impl->head];
++        if (msg_len > size)
++        {
++            /* Should not happen: the shared layer rejects size < max_size first. */
++            msg_len = size;
++        }
++
++        /*
++         * Tag-preserving copy: slot is capability-aligned and the payload (an SB
++         * buffer descriptor pointer) is copied whole, so its tag survives.
++         */
++        memcpy(data, slot, msg_len);
++        *size_copied = OSAL_SIZE_C(msg_len);
++
++        impl->head = (impl->head + 1) % impl->max_depth;
++        --impl->count;
++
++        /* Wake any thread waiting on queue space (harmless for non-blocking put). */
++        pthread_cond_signal(&impl->cond);
+     }
+ 
++    pthread_mutex_unlock(&impl->mutex);
++
+     return return_code;
+ }
+ 
+@@ -285,39 +270,46 @@ int32 OS_QueueGet_Impl(const OS_object_token_t *token, void *data, size_t size,
+ int32 OS_QueuePut_Impl(const OS_object_token_t *token, const void *data, size_t size, uint32 flags)
+ {
+     int32                            return_code;
+-    int                              result;
+-    struct timespec                  ts;
+     OS_impl_queue_internal_record_t *impl;
++    char                            *slot;
+ 
+-    impl = OS_OBJECT_TABLE_GET(OS_impl_queue_table, *token);
++    (void)flags;
+ 
+-    /*
+-     * NOTE - using a zero timeout here for the same reason that QueueGet does ---
+-     * checking the attributes and doing the actual send is non-atomic, and if
+-     * two threads call QueuePut() at the same time on a nearly-full queue,
+-     * one could block.
+-     */
+-    memset(&ts, 0, sizeof(ts));
++    impl = OS_OBJECT_TABLE_GET(OS_impl_queue_table, *token);
+ 
+-    /* send message */
+-    do
+-    {
+-        result = mq_timedsend(impl->id, data, size, 1, &ts);
+-    } while (result == -1 && errno == EINTR);
++    pthread_mutex_lock(&impl->mutex);
+ 
+-    if (result == 0)
+-    {
+-        return_code = OS_SUCCESS;
+-    }
+-    else if (errno == ETIMEDOUT)
++    if (impl->count >= impl->max_depth)
+     {
++        /* Non-blocking put semantics per OSAL: a full queue returns immediately. */
+         return_code = OS_QUEUE_FULL;
+     }
+     else
+     {
+-        /* Something else went wrong */
+-        return_code = OS_ERROR;
++        slot = impl->buffer + (impl->tail * impl->slot_stride);
++        if (size > impl->slot_stride)
++        {
++            /* Should not happen: the shared layer rejects size > max_size first. */
++            size = impl->slot_stride;
++        }
++
++        /*
++         * Tag-preserving copy: slot is capability-aligned and the payload is
++         * copied whole, so a capability payload keeps its tag intra-process.
++         */
++        memcpy(slot, data, size);
++        impl->msg_length[impl->tail] = size;
++
++        impl->tail = (impl->tail + 1) % impl->max_depth;
++        ++impl->count;
++
++        /* Wake a thread blocked in OS_QueueGet_Impl waiting for a message. */
++        pthread_cond_signal(&impl->cond);
++
++        return_code = OS_SUCCESS;
+     }
+ 
++    pthread_mutex_unlock(&impl->mutex);
++
+     return return_code;
+ }
+diff --git a/osal/src/os/posix/src/os-impl-tasks.c b/src/os/posix/src/os-impl-tasks.c
+index a7d9cb46..df12613a 100644
+--- a/osal/src/os/posix/src/os-impl-tasks.c
++++ b/osal/src/os/posix/src/os-impl-tasks.c
+@@ -61,6 +61,16 @@
+ #define OS_IMPL_STACK_EXTRA POSIX_GlobalVars.PageSize
+ #endif
+ 
++/*
++ * AP14: Minimum usable thread-stack size under CHERI purecap. Purecap frames
++ * are ~2x larger and musl's printf_core (used by the UT_Assert logging that
++ * runs inside worker tasks) needs headroom; 64 KB is comfortably sufficient
++ * and cheap for the OSAL task budget.
++ */
++#ifdef __CHERI_PURE_CAPABILITY__
++#define OS_IMPL_CHERI_MIN_STACK (64 * 1024)
++#endif
++
+ /* Tables where the OS object information is stored */
+ OS_impl_task_internal_record_t OS_impl_task_table[OS_MAX_TASKS];
+ 
+@@ -498,6 +508,22 @@ int32 OS_Posix_InternalTaskCreate_Impl(pthread_t       *pthr,
+          * Note that this budget can only be added when allocating the stack here,
+          * if the caller passed in a stack, they take responsibility for adding this.
+          */
++#ifdef __CHERI_PURE_CAPABILITY__
++        /*
++         * AP14: Under CHERI purecap, C stack frames are ~2x larger (16-byte
++         * capability spill/fill) and musl's printf_core needs extra headroom.
++         * A too-small thread stack overruns the thread's CSP bounds and faults
++         * CHERIBNDERR (0xc) (e.g. inside printf_core), rather than presenting as
++         * a soft overflow. Double the requested size and enforce a usable floor
++         * so small caller sizes (e.g. the 4 KB OSAL test tasks) cannot overflow.
++         */
++        stacksz *= 2;
++        if (stacksz < OS_IMPL_CHERI_MIN_STACK)
++        {
++            stacksz = OS_IMPL_CHERI_MIN_STACK;
++        }
++#endif
++
+         stacksz += OS_IMPL_STACK_EXTRA;
+ 
+         stacksz += POSIX_GlobalVars.PageSize - 1;
+diff --git a/osal/src/os/vxworks/src/os-impl-tasks.c b/src/os/vxworks/src/os-impl-tasks.c
+index 81af2725..f4227273 100644
+--- a/osal/src/os/vxworks/src/os-impl-tasks.c
++++ b/osal/src/os/vxworks/src/os-impl-tasks.c
+@@ -123,8 +123,8 @@ int32 OS_TaskCreate_Impl(const OS_object_token_t *token, uint32 flags)
+     int                             vxflags;
+     int                             vxpri;
+     size_t                          actualsz;
+-    unsigned long                   userstackbase;
+-    unsigned long                   actualstackbase;
++    cpuaddr                         userstackbase;
++    cpuaddr                         actualstackbase;
+     OS_impl_task_internal_record_t *lrec;
+     OS_task_internal_record_t      *task;
+ 
+@@ -148,7 +148,7 @@ int32 OS_TaskCreate_Impl(const OS_object_token_t *token, uint32 flags)
+      */
+     vxpri         = task->priority;
+     actualsz      = task->stack_size;
+-    userstackbase = (unsigned long)task->stack_pointer;
++    userstackbase = (cpuaddr)task->stack_pointer;
+ 
+     /*
+      * NOTE: Using taskInit() here rather than taskSpawn() allows us
+@@ -214,7 +214,7 @@ int32 OS_TaskCreate_Impl(const OS_object_token_t *token, uint32 flags)
+             }
+         }
+ 
+-        userstackbase = (unsigned long)lrec->heap_block;
++        userstackbase = (cpuaddr)lrec->heap_block;
+     }
+ 
+     if (userstackbase == 0)
+diff --git a/osal/src/unit-test-coverage/portable/src/coveragetest-no-condvar.c b/src/unit-test-coverage/portable/src/coveragetest-no-condvar.c
+index d803c0e2..178224d9 100644
+--- a/osal/src/unit-test-coverage/portable/src/coveragetest-no-condvar.c
++++ b/osal/src/unit-test-coverage/portable/src/coveragetest-no-condvar.c
+@@ -32,7 +32,7 @@ void Test_OS_CondVarCreate_Impl(void)
+      * int32 OS_CondVarCreate_Impl(const OS_object_token_t *token, uint32 options)
+      */
+ 
+-    OSAPI_TEST_FUNCTION_RC(OS_CondVarCreate_Impl, (UT_INDEX_0, 0), OS_ERR_NOT_IMPLEMENTED);
++    OSAPI_TEST_FUNCTION_RC(OS_CondVarCreate_Impl, (NULL, 0), OS_ERR_NOT_IMPLEMENTED);
+ }
+ 
+ void Test_OS_CondVarLock_Impl(void)
+@@ -40,7 +40,7 @@ void Test_OS_CondVarLock_Impl(void)
+     /* Test Case For:
+      * int32 OS_CondVarLock_Impl(const OS_object_token_t *token)
+      */
+-    OSAPI_TEST_FUNCTION_RC(OS_CondVarLock_Impl, (UT_INDEX_0), OS_ERR_NOT_IMPLEMENTED);
++    OSAPI_TEST_FUNCTION_RC(OS_CondVarLock_Impl, (NULL), OS_ERR_NOT_IMPLEMENTED);
+ }
+ 
+ void Test_OS_CondVarUnlock_Impl(void)
+@@ -48,7 +48,7 @@ void Test_OS_CondVarUnlock_Impl(void)
+     /* Test Case For:
+      * int32 OS_CondVarUnlock_Impl(const OS_object_token_t *token)
+      */
+-    OSAPI_TEST_FUNCTION_RC(OS_CondVarUnlock_Impl, (UT_INDEX_0), OS_ERR_NOT_IMPLEMENTED);
++    OSAPI_TEST_FUNCTION_RC(OS_CondVarUnlock_Impl, (NULL), OS_ERR_NOT_IMPLEMENTED);
+ }
+ 
+ void Test_OS_CondVarSignal_Impl(void)
+@@ -56,7 +56,7 @@ void Test_OS_CondVarSignal_Impl(void)
+     /* Test Case For:
+      * int32 OS_CondVarSignal_Impl(const OS_object_token_t *token)
+      */
+-    OSAPI_TEST_FUNCTION_RC(OS_CondVarSignal_Impl, (UT_INDEX_0), OS_ERR_NOT_IMPLEMENTED);
++    OSAPI_TEST_FUNCTION_RC(OS_CondVarSignal_Impl, (NULL), OS_ERR_NOT_IMPLEMENTED);
+ }
+ 
+ void Test_OS_CondVarBroadcast_Impl(void)
+@@ -64,7 +64,7 @@ void Test_OS_CondVarBroadcast_Impl(void)
+     /* Test Case For:
+      * int32 OS_CondVarBroadcast_Impl(const OS_object_token_t *token)
+      */
+-    OSAPI_TEST_FUNCTION_RC(OS_CondVarBroadcast_Impl, (UT_INDEX_0), OS_ERR_NOT_IMPLEMENTED);
++    OSAPI_TEST_FUNCTION_RC(OS_CondVarBroadcast_Impl, (NULL), OS_ERR_NOT_IMPLEMENTED);
+ }
+ 
+ void Test_OS_CondVarWait_Impl(void)
+@@ -72,7 +72,7 @@ void Test_OS_CondVarWait_Impl(void)
+     /* Test Case For:
+      * int32 OS_CondVarWait_Impl(const OS_object_token_t *token)
+      */
+-    OSAPI_TEST_FUNCTION_RC(OS_CondVarWait_Impl, (UT_INDEX_0), OS_ERR_NOT_IMPLEMENTED);
++    OSAPI_TEST_FUNCTION_RC(OS_CondVarWait_Impl, (NULL), OS_ERR_NOT_IMPLEMENTED);
+ }
+ 
+ void Test_OS_CondVarTimedWait_Impl(void)
+@@ -83,7 +83,7 @@ void Test_OS_CondVarTimedWait_Impl(void)
+     OS_time_t wakeup_time;
+ 
+     wakeup_time = OS_TimeAssembleFromMilliseconds(100, 100);
+-    OSAPI_TEST_FUNCTION_RC(OS_CondVarTimedWait_Impl, (UT_INDEX_0, &wakeup_time), OS_ERR_NOT_IMPLEMENTED);
++    OSAPI_TEST_FUNCTION_RC(OS_CondVarTimedWait_Impl, (NULL, &wakeup_time), OS_ERR_NOT_IMPLEMENTED);
+ }
+ 
+ void Test_OS_CondVarDelete_Impl(void)
+@@ -91,7 +91,7 @@ void Test_OS_CondVarDelete_Impl(void)
+     /* Test Case For:
+      * int32 OS_CondVarDelete_Impl(const OS_object_token_t *token)
+      */
+-    OSAPI_TEST_FUNCTION_RC(OS_CondVarDelete_Impl, (UT_INDEX_0), OS_ERR_NOT_IMPLEMENTED);
++    OSAPI_TEST_FUNCTION_RC(OS_CondVarDelete_Impl, (NULL), OS_ERR_NOT_IMPLEMENTED);
+ }
+ 
+ void Test_OS_CondVarGetInfo_Impl(void)
+@@ -101,7 +101,7 @@ void Test_OS_CondVarGetInfo_Impl(void)
+      */
+     OS_condvar_prop_t cv_prop;
+ 
+-    OSAPI_TEST_FUNCTION_RC(OS_CondVarGetInfo_Impl, (UT_INDEX_0, &cv_prop), OS_ERR_NOT_IMPLEMENTED);
++    OSAPI_TEST_FUNCTION_RC(OS_CondVarGetInfo_Impl, (NULL, &cv_prop), OS_ERR_NOT_IMPLEMENTED);
+ }
+ 
+ /* ------------------- End of test cases --------------------------------------*/
+diff --git a/osal/src/unit-test-coverage/portable/src/coveragetest-no-loader.c b/src/unit-test-coverage/portable/src/coveragetest-no-loader.c
+index 7e3f3c49..30cb890f 100644
+--- a/osal/src/unit-test-coverage/portable/src/coveragetest-no-loader.c
++++ b/osal/src/unit-test-coverage/portable/src/coveragetest-no-loader.c
+@@ -30,7 +30,7 @@ void Test_OS_ModuleLoad_Impl(void)
+     /* Test Case For:
+      * int32 OS_ModuleLoad_Impl ( uint32 module_id, char *translated_path )
+      */
+-    OSAPI_TEST_FUNCTION_RC(OS_ModuleLoad_Impl, (UT_INDEX_0, "local"), OS_ERR_NOT_IMPLEMENTED);
++    OSAPI_TEST_FUNCTION_RC(OS_ModuleLoad_Impl, (NULL, "local"), OS_ERR_NOT_IMPLEMENTED);
+ }
+ 
+ void Test_OS_ModuleUnload_Impl(void)
+@@ -38,7 +38,7 @@ void Test_OS_ModuleUnload_Impl(void)
+     /* Test Case For:
+      * int32 OS_ModuleUnload_Impl ( uint32 module_id )
+      */
+-    OSAPI_TEST_FUNCTION_RC(OS_ModuleUnload_Impl, (UT_INDEX_0), OS_ERR_NOT_IMPLEMENTED);
++    OSAPI_TEST_FUNCTION_RC(OS_ModuleUnload_Impl, (NULL), OS_ERR_NOT_IMPLEMENTED);
+ }
+ 
+ void Test_OS_ModuleGetInfo_Impl(void)
+@@ -49,7 +49,7 @@ void Test_OS_ModuleGetInfo_Impl(void)
+     OS_module_prop_t module_prop;
+ 
+     memset(&module_prop, 0, sizeof(module_prop));
+-    OSAPI_TEST_FUNCTION_RC(OS_ModuleGetInfo_Impl, (UT_INDEX_0, &module_prop), OS_ERR_NOT_IMPLEMENTED);
++    OSAPI_TEST_FUNCTION_RC(OS_ModuleGetInfo_Impl, (NULL, &module_prop), OS_ERR_NOT_IMPLEMENTED);
+ }
+ 
+ /* ------------------- End of test cases --------------------------------------*/
+diff --git a/osal/src/unit-test-coverage/portable/src/coveragetest-no-shell.c b/src/unit-test-coverage/portable/src/coveragetest-no-shell.c
+index 3a86ac62..39f31a46 100644
+--- a/osal/src/unit-test-coverage/portable/src/coveragetest-no-shell.c
++++ b/osal/src/unit-test-coverage/portable/src/coveragetest-no-shell.c
+@@ -31,7 +31,7 @@ void Test_OS_ShellOutputToFile_Impl(void)
+     /* Test Case For:
+      * int32 OS_ShellOutputToFile_Impl(uint32 stream_id, const char* Cmd)
+      */
+-    OSAPI_TEST_FUNCTION_RC(OS_ShellOutputToFile_Impl, (UT_INDEX_0, "ut"), OS_ERR_NOT_IMPLEMENTED);
++    OSAPI_TEST_FUNCTION_RC(OS_ShellOutputToFile_Impl, (NULL, "ut"), OS_ERR_NOT_IMPLEMENTED);
+ }
+ 
+ /* ------------------- End of test cases --------------------------------------*/
+diff --git a/osal/src/unit-test-coverage/ut-stubs/src/libc-stdlib-stubs.c b/src/unit-test-coverage/ut-stubs/src/libc-stdlib-stubs.c
+index 98bbbd64..b290206a 100644
+--- a/osal/src/unit-test-coverage/ut-stubs/src/libc-stdlib-stubs.c
++++ b/osal/src/unit-test-coverage/ut-stubs/src/libc-stdlib-stubs.c
+@@ -35,7 +35,23 @@
+  */
+ #define MPOOL_START_SIGNATURE 0x8a458c6b
+ #define MPOOL_BLOCK_SIGNATURE 0x3ef65721
+-#define MPOOL_ALIGN           16
++/*
++ * MPOOL_ALIGN is both the returned-block alignment AND the size of the
++ * per-block inline header slot: each block's MPOOL_REC descriptor is placed at
++ * (NextBlock - sizeof(struct MPOOL_REC)) inside the MPOOL_ALIGN-sized gap that
++ * precedes the block. The scheme therefore requires
++ * sizeof(struct MPOOL_REC) <= MPOOL_ALIGN, and MPOOL_ALIGN must be a power of
++ * two (it is used as a rounding mask). On CHERI purecap "cpuaddr" is a 16-byte
++ * capability, growing MPOOL_REC to 24 bytes, so the historical value of 16 is
++ * too small — the descriptor would overlap and corrupt the pool header
++ * ("heap corruption detected"). Use 32 under purecap; the _Static_assert below
++ * guards against future drift. (AP12/AP36)
++ */
++#if defined(__CHERI_PURE_CAPABILITY__)
++#define MPOOL_ALIGN 32
++#else
++#define MPOOL_ALIGN 16
++#endif
+ 
+ struct MPOOL_REC
+ {
+@@ -44,6 +60,11 @@ struct MPOOL_REC
+     uint32  Size;
+ };
+ 
++/* Portable (C99) compile-time guard: fails to compile if the inline block
++ * header would overlap the pool header. Prevents silent drift if MPOOL_REC grows
++ * (e.g. cpuaddr width changes). */
++typedef char ocs_mpool_rec_fits_align[(sizeof(struct MPOOL_REC) <= MPOOL_ALIGN) ? 1 : -1];
++
+ void OCS_exit(int c)
+ {
+     UT_DEFAULT_IMPL(OCS_exit);
+@@ -109,7 +130,7 @@ void *OCS_malloc(size_t sz)
+     {
+         PoolStart = (cpuaddr)PoolPtr;
+         PoolEnd   = PoolStart + PoolSize;
+-        PoolStart = (PoolStart + MPOOL_ALIGN - 1) & ~((cpuaddr)MPOOL_ALIGN - 1);
++        PoolStart = (cpuaddr)__builtin_align_up((void *)PoolStart, MPOOL_ALIGN);
+         PoolSize  = PoolEnd - PoolStart;
+ 
+         /*
+diff --git a/osal/ut_assert/inc/utstubs.h b/ut_assert/inc/utstubs.h
+index 2eb1bda5..ac6347fb 100644
+--- a/osal/ut_assert/inc/utstubs.h
++++ b/osal/ut_assert/inc/utstubs.h
+@@ -50,11 +50,21 @@ typedef cpuaddr UT_EntryKey_t;
+ /**
+  * Type for generic integer value return codes
+  *
+- * By using the C99 "ptrdiff_t" type, this should be large enough to also
+- * store pointer values on the target system, in addition to all normal
+- * integer values.
+- */
+-typedef ptrdiff_t UT_IntReturn_t;
++ * This must be large enough to also store pointer values on the target
++ * system, in addition to all normal integer values, because a large body
++ * of tests configure a pointer return value by casting the pointer to this
++ * type (e.g. UT_SetDefaultReturnValue(KEY, (UT_IntReturn_t)ptr)).
++ *
++ * On CHERI purecap a pointer is a 128-bit capability (16 bytes) carrying a
++ * tag + bounds; the C99 "ptrdiff_t" (8 bytes) would truncate it, stripping
++ * the tag and producing an invalid capability on read-back (CHERITAG 0xa
++ * when the stubbed function's return value is dereferenced). "intptr_t" is
++ * "signed __intcap" under purecap and holds a full capability, so the cast
++ * round-trips the pointer intact. On conventional targets intptr_t is an
++ * 8-byte integer identical in width to ptrdiff_t, so behavior is unchanged.
++ * (AP01)
++ */
++typedef intptr_t UT_IntReturn_t;
+ 
+ /**
+  * Macro to obtain a UT_EntryKey_t value from any function name
+diff --git a/osal/ut_assert/src/utstubs.c b/ut_assert/src/utstubs.c
+index a2a1839c..3f040ed9 100644
+--- a/osal/ut_assert/src/utstubs.c
++++ b/osal/ut_assert/src/utstubs.c
+@@ -297,6 +297,21 @@ bool UT_StoreRetval(UT_RetvalBuf_t *Buf, const void *ValuePtr, size_t ValueSize,
+         case UT_GENRE_SIZE(UT_ValueGenre_INTEGER, sizeof(int64)):
+             Buf->Integer = *((int64 const *)ValuePtr);
+             break;
++#if defined(__CHERI_PURE_CAPABILITY__)
++        /*
++         * On CHERI purecap a pointer/capability is 16 bytes, wider than any
++         * plain integer (int64 == 8). A large body of tests configure a
++         * pointer return value by casting it to UT_IntReturn_t (now the
++         * capability-carrying "intptr_t") and passing it through the INTEGER
++         * genre. Store it as a full capability so the tag survives; the union
++         * aliases Integer and Ptr, so an integer read-back still sees the low
++         * bits. (Guarded because on conventional targets this size equals the
++         * int64 case above.) (AP01)
++         */
++        case UT_GENRE_SIZE(UT_ValueGenre_INTEGER, sizeof(UT_IntReturn_t)):
++            Buf->Integer = *((UT_IntReturn_t const *)ValuePtr);
++            break;
++#endif
+ 
+         case UT_GENRE_SIZE(UT_ValueGenre_FLOAT, sizeof(float)):
+             Buf->FloatingPt = *((float const *)ValuePtr);
+@@ -332,6 +347,17 @@ bool UT_LoadRetval(void *ValuePtr, size_t ValueSize, const UT_RetvalBuf_t *Buf,
+         case UT_GENRE_SIZE(UT_ValueGenre_INTEGER, sizeof(int64)):
+             *((int64 *)ValuePtr) = Buf->Integer;
+             break;
++#if defined(__CHERI_PURE_CAPABILITY__)
++        /*
++         * Capability-width (16-byte) INTEGER-genre value: the return buffer is
++         * a pointer slot (e.g. a stub returning CF_Channel_t *). Write the full
++         * capability so the tag/bounds survive into the dereferenced pointer.
++         * Distinct from the int64 case only under purecap. (AP01)
++         */
++        case UT_GENRE_SIZE(UT_ValueGenre_INTEGER, sizeof(UT_IntReturn_t)):
++            *((UT_IntReturn_t *)ValuePtr) = Buf->Integer;
++            break;
++#endif
+ 
+         case UT_GENRE_SIZE(UT_ValueGenre_FLOAT, sizeof(float)):
+             *((float *)ValuePtr) = Buf->FloatingPt;
+# === SECTION: cfe ===
+diff --git a/cfe/modules/cfe_testcase/src/tbl_content_access_test.c b/modules/cfe_testcase/src/tbl_content_access_test.c
+index 65059aaf..3cdd0f53 100644
+--- a/cfe/modules/cfe_testcase/src/tbl_content_access_test.c
++++ b/cfe/modules/cfe_testcase/src/tbl_content_access_test.c
+@@ -110,7 +110,17 @@ void TestGetReleaseAddresses(void)
+     char                 TblName[10];
+     CFE_TBL_Handle_t     TblHandles[numValidTbls + 1];
+     void                *TblPtrs[numValidTbls + 1];
+-    CFE_TEST_TestTable_t TblPtrsList[numValidTbls + 1];
++    /*
++     * AP76: This is the backing storage into which CFE_TBL_GetAddresses writes a
++     * table ADDRESS (a void*) via *TblPtrs[i]. It must therefore hold a full
++     * pointer per slot. The upstream type CFE_TEST_TestTable_t is only 8 bytes
++     * and happens to equal sizeof(void*) on conventional targets; under CHERI
++     * purecap a void* is a 16-byte capability, so a struct-sized slot is
++     * overrun by the capability store (CHERIBNDERR 0xc). Use a void* array so
++     * each slot is capability-sized. (Only used as output storage; its contents
++     * are never read as a TestTable, so this changes nothing the test asserts.)
++     */
++    void                *TblPtrsList[numValidTbls + 1];
+     CFE_TEST_TestTable_t TestTable = { 1, 2 };
+ 
+     /* Put an invalid handle at the start*/
+diff --git a/cfe/modules/core_api/ut-stubs/src/cfe_es_handlers.c b/modules/core_api/ut-stubs/src/cfe_es_handlers.c
+index 9f4cfc93..d5b54e1b 100644
+--- a/cfe/modules/core_api/ut-stubs/src/cfe_es_handlers.c
++++ b/cfe/modules/core_api/ut-stubs/src/cfe_es_handlers.c
+@@ -61,7 +61,7 @@ struct UT_AlignTest
+  * Determine the actual alignment of the CFE_ES_PoolAlign_t structure.
+  * This is done by checking the offset of a struct member of that type following a single byte.
+  */
+-static const cpuaddr UT_ESPOOL_ALIGN_MASK = ((cpuaddr) & ((struct UT_AlignTest *)0)->Align) - 1;
++static const size_t UT_ESPOOL_ALIGN = offsetof(struct UT_AlignTest, Align);
+ 
+ /*
+  * Unit-test stub definitions/limits
+@@ -363,8 +363,8 @@ void UT_DefaultHandler_CFE_ES_GetPoolBuf(void *UserObj, UT_EntryKey_t FuncKey, c
+     size_t  PositionStart;
+     size_t  PositionEnd;
+     void   *PoolPtr;
+-    cpuaddr BufAddrStart;
+-    cpuaddr BufAddrEnd;
++    void   *BufAddrStart;
++    void   *BufAddrEnd;
+     int32   status;
+ 
+     if (!UT_Stub_GetInt32StatusCode(Context, &status))
+@@ -388,15 +388,14 @@ void UT_DefaultHandler_CFE_ES_GetPoolBuf(void *UserObj, UT_EntryKey_t FuncKey, c
+             PositionStart = 0;
+         }
+ 
+-        BufAddrStart = (cpuaddr)PoolPtr + PositionStart;
+-        BufAddrStart = (BufAddrStart + UT_ESPOOL_ALIGN_MASK) & ~UT_ESPOOL_ALIGN_MASK;
+-        BufAddrEnd   = (BufAddrStart + Size + UT_ESPOOL_ALIGN_MASK) & ~UT_ESPOOL_ALIGN_MASK;
+-        PositionEnd  = BufAddrEnd - (cpuaddr)PoolPtr;
++        BufAddrStart = __builtin_align_up((char *)PoolPtr + PositionStart, UT_ESPOOL_ALIGN);
++        BufAddrEnd   = __builtin_align_up((char *)BufAddrStart + Size, UT_ESPOOL_ALIGN);
++        PositionEnd  = (size_t)((char *)BufAddrEnd - (char *)PoolPtr);
+ 
+         if (PositionEnd <= PoolSize)
+         {
+             *BufPtr = CFE_ES_MEMPOOLBUF_C(BufAddrStart);
+-            memset((void *)BufAddrStart, 0x55, Size);
++            memset(BufAddrStart, 0x55, Size);
+ 
+             /*
+              * Unfortunately the UT assert stub library is missing
+diff --git a/cfe/modules/es/config/default_cfe_es_memaddress.h b/modules/es/config/default_cfe_es_memaddress.h
+index a6aa45f2..905bf323 100644
+--- a/cfe/modules/es/config/default_cfe_es_memaddress.h
++++ b/cfe/modules/es/config/default_cfe_es_memaddress.h
+@@ -68,9 +68,24 @@ typedef uint64 CFE_ES_MemOffset_t;
+ /**
+  * @brief Type used for memory addresses in command and telemetry messages
+  *
+- * Use a full 64-bit integer value for memory offsets
++ * This type stores a live memory address that is later reconstructed and
++ * DEREFERENCED via CFE_ES_MEMADDRESS_TO_PTR (e.g. HK copy-table output packet
++ * addresses, MM symbol addresses, CS buffer addresses). On CHERI purecap a
++ * dereferenceable address is a 128-bit capability (16 bytes) carrying a tag +
++ * bounds; a 64-bit integer cannot hold it — the CFE_ES_MEMADDRESS_C() store
++ * would truncate the capability (strip the tag) and CFE_ES_MEMADDRESS_TO_PTR()
++ * would yield an untagged pointer, faulting CHERITAG (0xa) on first use (seen
++ * in hk_utils / mm_dump memcpy). Use the capability-carrying "uintptr_t" so the
++ * pointer round-trips intact within the process. On conventional targets this
++ * remains a 64-bit integer. The conversion macros below already cast through
++ * "cpuaddr" (== uintptr_t), so they preserve the capability with this typedef.
++ * (AP01/AP34)
+  */
++#if defined(__CHERI_PURE_CAPABILITY__)
++typedef uintptr_t CFE_ES_MemAddress_t;
++#else
+ typedef uint64 CFE_ES_MemAddress_t;
++#endif
+ 
+ /**
+  * @brief Memory Address initializer wrapper
+diff --git a/cfe/modules/es/fsw/inc/cfe_es_internal_cfg.h b/modules/es/fsw/inc/cfe_es_internal_cfg.h
+index 1d662b9f..7ce324c4 100644
+--- a/cfe/modules/es/fsw/inc/cfe_es_internal_cfg.h
++++ b/cfe/modules/es/fsw/inc/cfe_es_internal_cfg.h
+@@ -347,8 +347,18 @@
+ **  \par Limits
+ **       This must always be a power of 2, as it is used as a binary address mask.
+ */
+-#define CFE_PLATFORM_ES_MEMPOOL_ALIGN_SIZE_MIN         CFE_PLATFORM_ES_CFGVAL(MEMPOOL_ALIGN_SIZE_MIN)
++#define CFE_PLATFORM_ES_MEMPOOL_ALIGN_SIZE_MIN CFE_PLATFORM_ES_CFGVAL(MEMPOOL_ALIGN_SIZE_MIN)
++#ifdef __CHERI_PURE_CAPABILITY__
++/*
++ * On CHERI purecap, pool payloads may hold capabilities (e.g. an SB buffer
++ * descriptor carrying a tagged CFE_SB_BufferD_t pointer link). A capability
++ * store/load requires sizeof(void *)-byte (16) alignment or the access faults
++ * (SIGBUS BUS_ADRALN). Default the minimum pool alignment to 16. (AP12/AP36/AP37)
++ */
++#define DEFAULT_CFE_PLATFORM_ES_MEMPOOL_ALIGN_SIZE_MIN 16
++#else
+ #define DEFAULT_CFE_PLATFORM_ES_MEMPOOL_ALIGN_SIZE_MIN 4
++#endif
+ 
+ /**
+ **  \cfeescfg ES Nonvolatile Startup Filename
+diff --git a/cfe/modules/es/fsw/src/cfe_es_generic_pool.c b/modules/es/fsw/src/cfe_es_generic_pool.c
+index 1ee80fd4..dc9b43b3 100644
+--- a/cfe/modules/es/fsw/src/cfe_es_generic_pool.c
++++ b/cfe/modules/es/fsw/src/cfe_es_generic_pool.c
+@@ -262,6 +262,18 @@ int32 CFE_ES_GenPoolInitialize(CFE_ES_GenPoolRecord_t    *PoolRecPtr,
+      */
+     memset(PoolRecPtr, 0, sizeof(*PoolRecPtr));
+ 
++    /*
++     * NOTE (CHERI purecap): the 16-byte payload-alignment floor required so that
++     * capability-bearing pool payloads (e.g. an SB buffer descriptor's tagged
++     * pointer link) are capability-aligned is enforced ONE LAYER UP, in
++     * CFE_ES_PoolCreateEx_WithAlignment() (cfe_es_mempool.c), which is the only
++     * caller whose payloads hold capabilities. The generic-pool primitive itself
++     * must honor the caller-supplied alignment verbatim (including 0 == packed),
++     * because the CDS pool (cfe_es_cds_mempool.c) stores byte-blob user data and
++     * the coverage tests exercise the packed-layout contract directly. Flooring
++     * here would over-align every pool and break that contract. (AP12/AP36/AP37)
++     */
++
+     /*
+      * Convert alignment to a bit mask.
+      */
+diff --git a/cfe/modules/es/fsw/src/cfe_es_mempool.c b/modules/es/fsw/src/cfe_es_mempool.c
+index 4738a327..cf6fd324 100644
+--- a/cfe/modules/es/fsw/src/cfe_es_mempool.c
++++ b/cfe/modules/es/fsw/src/cfe_es_mempool.c
+@@ -319,6 +319,20 @@ CFE_Status_t CFE_ES_PoolCreateEx_WithAlignment(CFE_ES_MemHandle_t *PoolID,
+         Alignment = CFE_PLATFORM_ES_MEMPOOL_ALIGN_SIZE_MIN;
+     }
+ 
++#ifdef __CHERI_PURE_CAPABILITY__
++    /*
++     * On CHERI purecap, payloads carved from the pool may store capabilities and
++     * therefore must be aligned to the capability size (sizeof(void *) == 16), or
++     * a capability store/load faults (SIGBUS BUS_ADRALN). Enforce this floor here
++     * regardless of the configured minimum so a platform-cfg override cannot drop
++     * pool payloads below capability alignment. (AP12/AP36)
++     */
++    if (Alignment < sizeof(void *))
++    {
++        Alignment = sizeof(void *);
++    }
++#endif
++
+     /*
+      * Most of the work is done by the generic pool implementation.
+      * This subsystem works in offsets, not pointers.
+diff --git a/cfe/modules/tbl/ut-coverage/tbl_UT.c b/modules/tbl/ut-coverage/tbl_UT.c
+index 3085e2ed..7064c396 100644
+--- a/cfe/modules/tbl/ut-coverage/tbl_UT.c
++++ b/cfe/modules/tbl/ut-coverage/tbl_UT.c
+@@ -628,7 +628,7 @@ void Test_CFE_TBL_ValidateCmd(void)
+     uint8                     Buff;
+     uint8                    *BuffPtr = &Buff;
+     CFE_TBL_ValidateCmd_t     ValidateCmd;
+-    CFE_TBL_CallbackFuncPtr_t ValFuncPtr = (CFE_TBL_CallbackFuncPtr_t)((unsigned long)&UT_InitializeTableRegistryNames);
++    CFE_TBL_CallbackFuncPtr_t ValFuncPtr = (CFE_TBL_CallbackFuncPtr_t)(void *)&UT_InitializeTableRegistryNames;
+     CFE_TBL_RegistryRec_t    *RegRecPtr;
+     CFE_TBL_LoadBuff_t       *LoadBuffPtr;
+ 
+# === SECTION: psp ===
+diff --git a/psp/fsw/pc-linux/src/cfe_psp_exception.c b/fsw/pc-linux/src/cfe_psp_exception.c
+index 67fe384..50d9a96 100644
+--- a/psp/fsw/pc-linux/src/cfe_psp_exception.c
++++ b/psp/fsw/pc-linux/src/cfe_psp_exception.c
+@@ -47,7 +47,9 @@ S
+ #include "cfe_psp_exceptionstorage_types.h"
+ #include "cfe_psp_exceptionstorage_api.h"
+ 
++#ifdef __GLIBC__
+ #include <execinfo.h>
++#endif
+ #include <signal.h>
+ 
+ /*
+@@ -67,7 +69,9 @@ sigset_t CFE_PSP_AsyncMask;
+ void CFE_PSP_ExceptionSigHandler(int signo, siginfo_t *si, void *ctxt)
+ {
+     CFE_PSP_Exception_LogData_t *Buffer;
++#ifdef __GLIBC__
+     int                          NumAddrs;
++#endif
+ 
+     /*
+      * Note that the time between CFE_PSP_Exception_GetNextContextBuffer()
+@@ -95,8 +99,12 @@ void CFE_PSP_ExceptionSigHandler(int signo, siginfo_t *si, void *ctxt)
+          */
+         clock_gettime(CLOCK_MONOTONIC, &Buffer->context_info.event_time);
+         memcpy(&Buffer->context_info.si, si, sizeof(Buffer->context_info.si));
++#ifdef __GLIBC__
+         NumAddrs             = backtrace(Buffer->context_info.bt_addrs, CFE_PSP_MAX_EXCEPTION_BACKTRACE_SIZE);
+         Buffer->context_size = offsetof(CFE_PSP_Exception_ContextDataEntry_t, bt_addrs[NumAddrs]);
++#else
++        Buffer->context_size = offsetof(CFE_PSP_Exception_ContextDataEntry_t, bt_addrs[0]);
++#endif
+         /* pthread_self() is signal-safe per POSIX.1-2013 */
+         Buffer->sys_task_id  = pthread_self();
+         CFE_PSP_Exception_WriteComplete();
+@@ -206,8 +214,13 @@ void CFE_PSP_AttachExceptions(void)
+      * by calling it once we ensure that it is loaded and therefore
+      * it is safe to use in a signal handler.
+      */
++#ifdef __GLIBC__
+     int bt_retvalue = backtrace(Addr, 1);
+     OS_printf("Number of addresses returned by backtrace = %d\n", bt_retvalue);
++#else
++    (void)Addr;
++    OS_printf("backtrace not available (non-glibc)\n");
++#endif
+ 
+     OS_printf("CFE_PSP: %s called\n", __func__);
+ 
+diff --git a/psp/fsw/pc-linux/src/cfe_psp_memory.c b/fsw/pc-linux/src/cfe_psp_memory.c
+index a603c81..02a724c 100644
+--- a/psp/fsw/pc-linux/src/cfe_psp_memory.c
++++ b/psp/fsw/pc-linux/src/cfe_psp_memory.c
+@@ -751,10 +751,68 @@ int32 CFE_PSP_GetCFETextSegmentInfo(cpuaddr *PtrToCFESegment, uint32 *SizeOfCFES
+     }
+     else
+     {
++#ifdef __CHERI_PURE_CAPABILITY__
++        /*
++         * AP75: Reading your own .text/code segment as data under CHERI purecap.
++         *
++         * CODE_START_ADDR/CODE_END_ADDR are `(cpuaddr)&_init` / `(cpuaddr)&_fini`.
++         * Under purecap, &_init and &_fini are SEALED code-sentry capabilities
++         * (symbols in the .text/init segment). Handing one to the caller, which
++         * then reads it byte-by-byte in CFE_ES_CalculateCRC, faults CHERISEAL
++         * (0xb) on the first load through the sealed capability.
++         *
++         * The core-text integrity checksum genuinely needs to READ .text as DATA.
++         * Derive a LOAD-permitted DATA capability spanning [_init, _fini) from the
++         * Program Counter Capability (PCC), which is the only ambient capability
++         * that spans the code segment (the global data capability does NOT cover
++         * .text — narrowing it to a text address yields an untagged cap and the
++         * CRC then faults CHERITAG 0xa). PCC carries PERMIT_LOAD (used for
++         * PC-relative constant loads), so a PCC-derived, unsealed, text-bounded
++         * capability can be read as data. address_get on the sealed &_init/&_fini
++         * sentries only reads the address field (never dereferences), so it is
++         * safe. If the derivation cannot be honored on this platform (bounds do
++         * not cover the range -> untagged result), fall back to reporting the
++         * segment unavailable, exactly like the existing PSP-unimplemented path;
++         * the core-text checksum is a cosmetic startup diagnostic (HK telemetry
++         * only) and does not affect ES/SB/TBL function.
++         */
++        ptraddr_t start_addr = __builtin_cheri_address_get((const void *)&_init);
++        ptraddr_t end_addr   = __builtin_cheri_address_get((const void *)&_fini);
++
++        if (end_addr > start_addr)
++        {
++            size_t seg_size = (size_t)(end_addr - start_addr);
++            void  *text_cap = __builtin_cheri_program_counter_get();
++
++            text_cap = __builtin_cheri_address_set(text_cap, start_addr);
++            text_cap = __builtin_cheri_bounds_set(text_cap, seg_size);
++
++            if (__builtin_cheri_tag_get(text_cap))
++            {
++                *PtrToCFESegment  = (cpuaddr)text_cap;
++                *SizeOfCFESegment = (uint32)seg_size;
++                return_code       = CFE_PSP_SUCCESS;
++            }
++            else
++            {
++                /* PCC bounds do not span [_init,_fini) on this platform. */
++                *PtrToCFESegment  = (cpuaddr)0;
++                *SizeOfCFESegment = 0;
++                return_code       = CFE_PSP_ERROR;
++            }
++        }
++        else
++        {
++            *PtrToCFESegment  = (cpuaddr)0;
++            *SizeOfCFESegment = 0;
++            return_code       = CFE_PSP_ERROR;
++        }
++#else
+         *PtrToCFESegment  = CODE_START_ADDR;
+         *SizeOfCFESegment = (uint32)(CODE_END_ADDR - CODE_START_ADDR);
+ 
+         return_code = CFE_PSP_SUCCESS;
++#endif
+     }
+ 
+     return return_code;
+diff --git a/psp/unit-test-coverage/ut-stubs/override_inc/rtems/score/todimpl.h b/unit-test-coverage/ut-stubs/override_inc/rtems/score/todimpl.h
+index 408b28c..632aa89 100644
+--- a/psp/unit-test-coverage/ut-stubs/override_inc/rtems/score/todimpl.h
++++ b/psp/unit-test-coverage/ut-stubs/override_inc/rtems/score/todimpl.h
+@@ -17,7 +17,7 @@
+  ************************************************************************/
+ 
+ /* PSP coverage stub replacement for todimpl.h */
+-#ifndef OVERRIDE_TOOIMPL_H
++#ifndef OVERRIDE_TODIMPL_H
+ #define OVERRIDE_TODIMPL_H
+ 
+ #include "PCS_todimpl.h"
+diff --git a/psp/unit-test-coverage/ut-stubs/src/PCS_stdlib_handlers.c b/unit-test-coverage/ut-stubs/src/PCS_stdlib_handlers.c
+index 6a583ae..fa3ad80 100644
+--- a/psp/unit-test-coverage/ut-stubs/src/PCS_stdlib_handlers.c
++++ b/psp/unit-test-coverage/ut-stubs/src/PCS_stdlib_handlers.c
+@@ -35,7 +35,23 @@
+  */
+ #define MPOOL_START_SIGNATURE 0x8a458c6b
+ #define MPOOL_BLOCK_SIGNATURE 0x3ef65721
+-#define MPOOL_ALIGN           16
++/*
++ * MPOOL_ALIGN is both the returned-block alignment AND the size of the
++ * per-block inline header slot: each block's MPOOL_REC descriptor is placed at
++ * (NextBlock - sizeof(struct MPOOL_REC)) inside the MPOOL_ALIGN-sized gap that
++ * precedes the block. The scheme therefore requires
++ * sizeof(struct MPOOL_REC) <= MPOOL_ALIGN, and MPOOL_ALIGN must be a power of
++ * two (it is used as a rounding mask). On CHERI purecap "cpuaddr" is a 16-byte
++ * capability, growing MPOOL_REC to 24 bytes, so the historical value of 16 is
++ * too small — the descriptor would overlap and corrupt the pool header,
++ * yielding a corrupted/NULL block pointer. Use 32 under purecap; the
++ * _Static_assert below guards against future drift. (AP12/AP36)
++ */
++#if defined(__CHERI_PURE_CAPABILITY__)
++#define MPOOL_ALIGN 32
++#else
++#define MPOOL_ALIGN 16
++#endif
+ 
+ struct MPOOL_REC
+ {
+@@ -44,6 +60,11 @@ struct MPOOL_REC
+     uint32  Size;
+ };
+ 
++/* Portable (C99) compile-time guard: fails to compile if the inline block
++ * header would overlap the pool header. Prevents silent drift if MPOOL_REC grows
++ * (e.g. cpuaddr width changes). */
++typedef char pcs_mpool_rec_fits_align[(sizeof(struct MPOOL_REC) <= MPOOL_ALIGN) ? 1 : -1];
++
+ void UT_DefaultHandler_PCS_strtoul(void *UserObj, UT_EntryKey_t FuncKey, const UT_StubContext_t *Context)
+ {
+     /* unsigned long int PCS_strtoul(const char *nptr, char **endptr, int base) */
+@@ -86,7 +107,7 @@ void UT_DefaultHandler_PCS_malloc(void *UserObj, UT_EntryKey_t FuncKey, const UT
+     {
+         PoolStart = (cpuaddr)PoolPtr;
+         PoolEnd   = PoolStart + PoolSize;
+-        PoolStart = (PoolStart + MPOOL_ALIGN - 1) & ~((cpuaddr)MPOOL_ALIGN - 1);
++        PoolStart = (cpuaddr)__builtin_align_up((void *)PoolStart, MPOOL_ALIGN);
+         PoolSize  = PoolEnd - PoolStart;
+ 
+         /*
+# === SECTION: apps/cf ===
+diff --git a/apps/cf/fsw/src/cf_clist.h b/fsw/src/cf_clist.h
+index 9dc5a66..157ae54 100644
+--- a/apps/cf/fsw/src/cf_clist.h
++++ b/apps/cf/fsw/src/cf_clist.h
+@@ -66,7 +66,7 @@ typedef struct CF_CListNode CF_CListNode_t;
+  * Given a pointer to a CF_CListNode_t object which is known to be a member of a
+  * larger container, this converts the pointer to that of the parent.
+  */
+-#define container_of(ptr, type, member) ((type *)((char *)(ptr) - (char *)offsetof(type, member)))
++#define container_of(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
+ 
+ /**
+  * @brief Callback function type for use with CF_CList_Traverse()
+diff --git a/apps/cf/fsw/src/cf_codec.c b/fsw/src/cf_codec.c
+index 5b6ac3e..5be359d 100644
+--- a/apps/cf/fsw/src/cf_codec.c
++++ b/apps/cf/fsw/src/cf_codec.c
+@@ -166,7 +166,7 @@ static inline void CF_Codec_Store_uint32(CF_CFDP_uint32_t *pdst, uint32 val)
+  * Internal helper routine only, not part of API.
+  *
+  *-----------------------------------------------------------------*/
+-static inline void CF_Codec_Store_uint64(CF_CFDP_uint64_t *pdst, uint64 val)
++static inline __attribute__((unused)) void CF_Codec_Store_uint64(CF_CFDP_uint64_t *pdst, uint64 val)
+ {
+     pdst->octets[7]   = val & 0xFF;
+     val             >>= 8;
+@@ -236,7 +236,7 @@ static inline void CF_Codec_Load_uint32(uint32 *pdst, const CF_CFDP_uint32_t *ps
+  * Internal helper routine only, not part of API.
+  *
+  *-----------------------------------------------------------------*/
+-static inline void CF_Codec_Load_uint64(uint64 *pdst, const CF_CFDP_uint64_t *psrc)
++static inline __attribute__((unused)) void CF_Codec_Load_uint64(uint64 *pdst, const CF_CFDP_uint64_t *psrc)
+ {
+     uint64 val = 0;
+ 
+diff --git a/apps/cf/unit-test/cf_utils_tests.c b/unit-test/cf_utils_tests.c
+index e178fa9..6326307 100644
+--- a/apps/cf/unit-test/cf_utils_tests.c
++++ b/apps/cf/unit-test/cf_utils_tests.c
+@@ -667,7 +667,7 @@ void Test_CF_WriteHistoryQueueDataToFile(void)
+ 
+     /* Act */
+     /* with no configuration, this should return no error (0) */
+-    UtAssert_INT32_EQ(CF_WriteHistoryQueueDataToFile(arg_fd, &ch, CF_QueueIdx_HIST), 0);
++    UtAssert_INT32_EQ(CF_WriteHistoryQueueDataToFile(arg_fd, &ch, CF_Direction_RX), 0);
+ 
+     /* Assert */
+     UtAssert_STUB_COUNT(CF_CList_Traverse, 1);
+# === SECTION: apps/cs ===
+diff --git a/apps/cs/fsw/src/cs_table_processing.c b/fsw/src/cs_table_processing.c
+index e0f651a..91077e9 100644
+--- a/apps/cs/fsw/src/cs_table_processing.c
++++ b/apps/cs/fsw/src/cs_table_processing.c
+@@ -929,7 +929,7 @@ CFE_Status_t CS_HandleTableUpdate(CS_TableWrapper_t *tw)
+         Result     = GetResult2;
+     }
+ 
+-    if ((Result == CFE_TBL_INFO_UPDATED))
++    if (Result == CFE_TBL_INFO_UPDATED)
+     {
+         if (CS_CheckTableId(tw, CS_ChecksumType_TABLES_TABLE))
+         {
+# === SECTION: apps/sbn ===
+diff --git a/apps/sbn/CMakeLists.txt b/CMakeLists.txt
+index 8fb9f65..ae1fa4f 100644
+--- a/apps/sbn/CMakeLists.txt
++++ b/apps/sbn/CMakeLists.txt
+@@ -1,4 +1,4 @@
+-cmake_minimum_required(VERSION 2.6.4)
++cmake_minimum_required(VERSION 3.5)
+ project(SBN_APP C)
+ 
+ # workaround until these definitions are exposed by cfe_sb
+diff --git a/apps/sbn/modules/filter/remap/CMakeLists.txt b/modules/filter/remap/CMakeLists.txt
+index dad01b7..8fa757f 100644
+--- a/apps/sbn/modules/filter/remap/CMakeLists.txt
++++ b/apps/sbn/modules/filter/remap/CMakeLists.txt
+@@ -1,4 +1,4 @@
+-cmake_minimum_required(VERSION 2.6.4)
++cmake_minimum_required(VERSION 3.5)
+ project(SBN_F_REMAP C)
+ 
+ if(NOT(IS_DIRECTORY ${SBN_APP_SOURCE_DIR}))
+diff --git a/apps/sbn/modules/protocol/udp/CMakeLists.txt b/modules/protocol/udp/CMakeLists.txt
+index 2bd2d0f..6841947 100644
+--- a/apps/sbn/modules/protocol/udp/CMakeLists.txt
++++ b/apps/sbn/modules/protocol/udp/CMakeLists.txt
+@@ -1,4 +1,4 @@
+-cmake_minimum_required(VERSION 2.6.4)
++cmake_minimum_required(VERSION 3.5)
+ project(SBN_UDP C)
+ 
+ if(NOT(IS_DIRECTORY ${SBN_APP_SOURCE_DIR}))

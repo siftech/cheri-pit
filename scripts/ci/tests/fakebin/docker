@@ -1,0 +1,115 @@
+#!/usr/bin/env bash
+
+#
+# Copyright (c) 2026 Smart Information Flow Technologies, LLC
+# SPDX-License-Identifier: MIT
+# 
+# This material is based upon work supported by DARPA and NIWC PAC under Contract
+# No. N66001-25-C-4001.
+#
+# Disclaimer: Any opinions, findings and conclusions or recommendations expressed in
+# this material are those of the author(s) and do not necessarily reflect the views of
+# DARPA and NIWC PAC.
+#
+# DISTRIBUTION STATEMENT A. Approved for public release. Distribution is unlimited.
+#
+
+# Fake `docker` for scripts/ci/tests/run.sh (no real docker/network). Stateful: tracks
+# "containers" and "images" as files under $FAKE_DOCKER_STATE so the test harness can assert that
+# validate_port.sh creates, labels, kills and removes them. Per-port build/test behaviour comes
+# from FAKE_BUILD_<port> / FAKE_TEST_<port> (ok|fail|chatty|slow / pass|fail|chatty|slow).
+# Named without a .sh extension on purpose: it is a test fixture, not shellcheck-gated code.
+set -u
+ST="${FAKE_DOCKER_STATE:?FAKE_DOCKER_STATE unset}"
+CDIR="$ST/containers"; IDIR="$ST/images"
+mkdir -p "$CDIR" "$IDIR"
+JOB="${CI_JOB_ID:-local}"
+sub="${1:-}"; shift || true
+
+case "$sub" in
+  info)      printf '%s\n' "${FAKE_DOCKER_ROOT:-$ST/root}"; mkdir -p "${FAKE_DOCKER_ROOT:-$ST/root}"; exit 0 ;;
+  ps)
+    # Two forms: `ps -aq --filter label=cheri-pit.job=<id>`; `ps -a --filter name=cheri-validate- --format ...`
+    want_label=""; quiet=0
+    for a in "$@"; do
+      case "$a" in
+        -aq|-qa) quiet=1 ;;
+        label=cheri-pit.job=*) want_label="${a#label=cheri-pit.job=}" ;;
+      esac
+    done
+    for f in "$CDIR"/*; do
+      [ -e "$f" ] || continue
+      name="$(basename "$f")"; lbl="$(sed -n 's/^job=//p' "$f")"; stt="$(sed -n 's/^status=//p' "$f")"
+      if [ "$quiet" = 1 ]; then
+        [ -n "$want_label" ] && [ "$lbl" != "$want_label" ] && continue
+        printf '%s\n' "$name"
+      else
+        case "$name" in cheri-validate-*) printf '%s %s %s %s\n' "$name" "$name" "${lbl:-<none>}" "${stt:-Up}" ;; esac
+      fi
+    done
+    exit 0 ;;
+  kill)   exit 0 ;;                                  # kill is a no-op in the fake
+  rm)     for a in "$@"; do [ "$a" = "-f" ] && continue; rm -f "$CDIR/$a"; done; exit 0 ;;
+  images) # `images -q <pattern>`
+    pat=""; for a in "$@"; do case "$a" in -q) ;; *) pat="$a" ;; esac; done
+    for f in "$IDIR"/*; do
+      [ -e "$f" ] || continue
+      tag="$(sed -n 's/^tag=//p' "$f")"; id="$(sed -n 's/^id=//p' "$f")"
+      # shellcheck disable=SC2053
+      if [ -z "$pat" ] || [[ "$tag" == $pat ]]; then printf '%s\n' "$id"; fi
+    done
+    exit 0 ;;
+  rmi)    for a in "$@"; do
+            [ "$a" = "-f" ] && continue
+            for f in "$IDIR"/*; do [ -e "$f" ] || continue
+              t="$(sed -n 's/^tag=//p' "$f")"; i="$(sed -n 's/^id=//p' "$f")"
+              { [ "$t" = "$a" ] || [ "$i" = "$a" ]; } && rm -f "$f"
+            done
+          done; exit 0 ;;
+  build)
+    tag=""; iid=""; ctx=""; args=("$@")
+    for ((n=0;n<${#args[@]};n++)); do
+      case "${args[n]}" in
+        -t) tag="${args[n+1]}" ;;
+        --iidfile) iid="${args[n+1]}" ;;
+        -f|--build-arg) ;;                           # skip their values below via n handling
+      esac
+    done
+    if [ "$tag" = "cheri-linux:latest" ]; then printf 'base build\n'; exit "${FAKE_BASE_RC:-0}"; fi
+    port="${tag#cheri-validate-}"; port="${port%%:*}"
+    beh="FAKE_BUILD_${port}"; beh="${!beh:-ok}"
+    case "$beh" in
+      fail)   printf 'configuring %s\nERROR: build broke\n' "$port"; exit 1 ;;
+      chatty) seq 1 200000 ;;
+    esac
+    [ "$beh" = slow ] && sleep "${FAKE_SLOW_SLEEP:-30}"
+    id="sha256:img-${port}-$$"
+    [ -n "$iid" ] && printf '%s' "$id" > "$iid"
+    printf 'tag=%s\nid=%s\n' "$tag" "$id" > "$IDIR/img-${port}"
+    printf 'built %s ok\n' "$port"; exit 0 ;;
+  run)
+    name=""; label=""
+    args=("$@")
+    for ((n=0;n<${#args[@]};n++)); do
+      case "${args[n]}" in
+        --name)  name="${args[n+1]}" ;;
+        --label) label="${args[n+1]#cheri-pit.job=}" ;;
+      esac
+    done
+    port="${name#cheri-validate-}"; port="${port%-$JOB}"
+    printf 'status=running\njob=%s\n' "$label" > "$CDIR/$name"     # container now exists
+    # Simulate an orphan appending a foreign line to the job's validated.txt during the run.
+    [ -n "${FAKE_INJECT_VALIDATED:-}" ] && printf '%s\n' "$FAKE_INJECT_VALIDATED" >> validated.txt
+    beh="FAKE_TEST_${port}"; beh="${!beh:-pass}"
+    case "$beh" in
+      pass)   printf 'tests passed for %s\n' "$port"; rm -f "$CDIR/$name"; exit 0 ;;
+      fail)   printf 'test 1 ok\ntest 7 FAILED\n' ; rm -f "$CDIR/$name"; exit 1 ;;
+      chatty) seq 1 200000; rm -f "$CDIR/$name"; exit 0 ;;
+      slow)   sleep "${FAKE_SLOW_SLEEP:-30}"; rm -f "$CDIR/$name"; exit 0 ;;   # real `timeout` fires first, leaving the container
+      block)  exec sleep "${FAKE_BLOCK_SLEEP:-60}" ;;   # exec so the job's timeout-kill reaches it; the job removes the container
+      late137) trap '' TERM; sleep "${FAKE_LATE_SLEEP:-3}"; rm -f "$CDIR/$name"; exit 137 ;; # ignores TERM, exits 137 AFTER the limit -> timeout
+      oom137) printf 'OOM\n'; rm -f "$CDIR/$name"; exit 137 ;;                  # exits 137 immediately (before the limit) -> plain failure
+    esac
+    exit 0 ;;
+  *) printf 'fake docker: unhandled %s %s\n' "$sub" "$*" >&2; exit 0 ;;
+esac

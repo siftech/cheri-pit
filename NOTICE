@@ -1,0 +1,43 @@
+cheri-pit
+=========
+
+This repository (the cheri-pit plugin, the CHERI Porting Guide under `guide/`,
+the infrastructure under `infra/`, and all tooling) is licensed under the MIT
+License. See LICENSE.
+
+Per-project port patches
+------------------------
+
+Each entry under `projects/<name>/` contains a `cherilinux.patch` that modifies
+the source code of an upstream third-party project to build and run on CHERI
+purecap. A patch is a derivative work of the project it patches and is therefore
+governed by **that upstream project's license**, not the MIT license of this
+repository.
+
+The upstream license for each port is recorded in the `license:` field of the
+corresponding `projects/<name>/project.yaml`. Before redistributing a port's
+patch, consult the upstream project's license terms.
+
+The MIT license of this repository applies to the original work in this
+repository: the plugin, the guide, the infrastructure, and the build/test
+recipes (`project.yaml`, `Dockerfile`, `build.sh`, `test.sh`) — to the extent
+those recipes are not themselves derivative of upstream build systems.
+
+Third-party base image
+----------------------
+
+The `infra/base` image builds FROM the Morello SDK image published by the
+Morello project (https://registry.morello-project.org). That image and the
+Morello LLVM/musl toolchain it provides are subject to their own licenses.
+
+Acknowledgment
+--------------
+
+This material is based upon work supported by DARPA and NIWC PAC under Contract
+No. N66001-25-C-4001.
+
+Disclaimer: Any opinions, findings and conclusions or recommendations expressed in
+this material are those of the author(s) and do not necessarily reflect the views of
+DARPA and NIWC PAC.
+
+DISTRIBUTION STATEMENT A. Approved for public release. Distribution is unlimited.

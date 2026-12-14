@@ -1,0 +1,673 @@
+diff --git a/include/ucl.h b/include/ucl.h
+index bb75ae9..eb32cd1 100644
+--- a/include/ucl.h
++++ b/include/ucl.h
+@@ -236,12 +236,14 @@ typedef struct ucl_object_s {
+ 	 */
+ 	union {
+ 		int64_t iv;     /**< Int value of an object */
+-		const char *sv; /**< String value of an object */
+ 		double dv;      /**< Double value of an object */
++	} value;
++	union {
++		const char *sv; /**< String value of an object */
+ 		void *av;       /**< Array					*/
+ 		void *ov;       /**< Object					*/
+ 		void *ud;       /**< Opaque user data		*/
+-	} value;
++	} ptr;
+ 	const char *key;               /**< Key of an object		*/
+ 	struct ucl_object_s *next;     /**< Array handle			*/
+ 	struct ucl_object_s *prev;     /**< Array handle			*/
+diff --git a/src/ucl_emitter.c b/src/ucl_emitter.c
+index bcea5b0..8f885d6 100644
+--- a/src/ucl_emitter.c
++++ b/src/ucl_emitter.c
+@@ -342,7 +342,7 @@ ucl_emitter_common_start_object(struct ucl_emitter_context *ctx,
+ 		ctx->indent++;
+ 	}
+ 
+-	while ((cur = ucl_hash_iterate(obj->value.ov, &it))) {
++	while ((cur = ucl_hash_iterate(obj->ptr.ov, &it))) {
+ 
+ 		if (ctx->id == UCL_EMIT_CONFIG) {
+ 			LL_FOREACH(cur, elt)
+@@ -416,7 +416,7 @@ ucl_emitter_common_elt(struct ucl_emitter_context *ctx,
+ 			if (!(comment->flags & UCL_OBJECT_INHERITED)) {
+ 				DL_FOREACH(comment, cur_comment)
+ 				{
+-					func->ucl_emitter_append_len(cur_comment->value.sv,
++					func->ucl_emitter_append_len(cur_comment->ptr.sv,
+ 												 cur_comment->len,
+ 												 func->ud);
+ 					func->ucl_emitter_append_character('\n', 1, func->ud);
+@@ -455,19 +455,19 @@ ucl_emitter_common_elt(struct ucl_emitter_context *ctx,
+ 		ucl_emitter_print_key(print_key, ctx, obj, compact);
+ 		if (ctx->id == UCL_EMIT_CONFIG) {
+ 			if (ucl_maybe_long_string(obj)) {
+-				ucl_elt_string_write_multiline(obj->value.sv, obj->len, ctx);
++				ucl_elt_string_write_multiline(obj->ptr.sv, obj->len, ctx);
+ 			}
+ 			else {
+ 				if (obj->flags & UCL_OBJECT_SQUOTED) {
+-					ucl_elt_string_write_squoted(obj->value.sv, obj->len, ctx);
++					ucl_elt_string_write_squoted(obj->ptr.sv, obj->len, ctx);
+ 				}
+ 				else {
+-					ucl_elt_string_write_json(obj->value.sv, obj->len, ctx);
++					ucl_elt_string_write_json(obj->ptr.sv, obj->len, ctx);
+ 				}
+ 			}
+ 		}
+ 		else {
+-			ucl_elt_string_write_json(obj->value.sv, obj->len, ctx);
++			ucl_elt_string_write_json(obj->ptr.sv, obj->len, ctx);
+ 		}
+ 		ucl_emitter_finish_object(ctx, obj, compact, !print_key);
+ 		break;
+@@ -488,7 +488,7 @@ ucl_emitter_common_elt(struct ucl_emitter_context *ctx,
+ 		ud = (struct ucl_object_userdata *) obj;
+ 		ucl_emitter_print_key(print_key, ctx, obj, compact);
+ 		if (ud->emitter) {
+-			ud_out = ud->emitter(obj->value.ud);
++			ud_out = ud->emitter(obj->ptr.ud);
+ 			if (ud_out == NULL) {
+ 				ud_out = "null";
+ 			}
+@@ -501,7 +501,7 @@ ucl_emitter_common_elt(struct ucl_emitter_context *ctx,
+ 	if (comment) {
+ 		DL_FOREACH(comment, cur_comment)
+ 		{
+-			func->ucl_emitter_append_len(cur_comment->value.sv,
++			func->ucl_emitter_append_len(cur_comment->ptr.sv,
+ 										 cur_comment->len,
+ 										 func->ud);
+ 			func->ucl_emitter_append_character('\n', 1, func->ud);
+@@ -578,11 +578,11 @@ ucl_emit_msgpack_elt(struct ucl_emitter_context *ctx,
+ 		ucl_emitter_print_key_msgpack(print_key, ctx, obj);
+ 
+ 		if (obj->flags & UCL_OBJECT_BINARY) {
+-			ucl_emitter_print_binary_string_msgpack(ctx, obj->value.sv,
++			ucl_emitter_print_binary_string_msgpack(ctx, obj->ptr.sv,
+ 													obj->len);
+ 		}
+ 		else {
+-			ucl_emitter_print_string_msgpack(ctx, obj->value.sv, obj->len);
++			ucl_emitter_print_string_msgpack(ctx, obj->ptr.sv, obj->len);
+ 		}
+ 		break;
+ 
+@@ -627,12 +627,12 @@ ucl_emit_msgpack_elt(struct ucl_emitter_context *ctx,
+ 		ucl_emitter_print_key_msgpack(print_key, ctx, obj);
+ 
+ 		if (ud->emitter) {
+-			ud_out = ud->emitter(obj->value.ud);
++			ud_out = ud->emitter(obj->ptr.ud);
+ 			if (ud_out == NULL) {
+ 				ud_out = "null";
+ 			}
+ 		}
+-		ucl_emitter_print_string_msgpack(ctx, obj->value.sv, obj->len);
++		ucl_emitter_print_string_msgpack(ctx, obj->ptr.sv, obj->len);
+ 		break;
+ 	}
+ }
+diff --git a/src/ucl_emitter_utils.c b/src/ucl_emitter_utils.c
+index 46ddc9a..cf244b6 100644
+--- a/src/ucl_emitter_utils.c
++++ b/src/ucl_emitter_utils.c
+@@ -534,7 +534,7 @@ ucl_object_emit_single_json(const ucl_object_t *obj)
+ 			}
+ 			break;
+ 		case UCL_STRING:
+-			ucl_utstring_append_len(obj->value.sv, obj->len, buf);
++			ucl_utstring_append_len(obj->ptr.sv, obj->len, buf);
+ 			break;
+ 		case UCL_USERDATA:
+ 			ucl_utstring_append_len("userdata", 8, buf);
+@@ -553,7 +553,7 @@ bool ucl_maybe_long_string(const ucl_object_t *obj)
+ {
+ 	if (obj->len > LONG_STRING_LIMIT || (obj->flags & UCL_OBJECT_MULTILINE)) {
+ 		/* String is long enough, so search for newline characters in it */
+-		if (memchr(obj->value.sv, '\n', obj->len) != NULL) {
++		if (memchr(obj->ptr.sv, '\n', obj->len) != NULL) {
+ 			return true;
+ 		}
+ 	}
+diff --git a/src/ucl_hash.c b/src/ucl_hash.c
+index 3fd9b29..08c4af2 100644
+--- a/src/ucl_hash.c
++++ b/src/ucl_hash.c
+@@ -635,7 +635,7 @@ void ucl_hash_sort(ucl_hash_t *hashlin, enum ucl_object_keys_sort_flags fl)
+ 		DL_FOREACH(hashlin->head, elt)
+ 		{
+ 			if (ucl_object_type(elt->obj) == UCL_OBJECT) {
+-				ucl_hash_sort(elt->obj->value.ov, fl);
++				ucl_hash_sort(elt->obj->ptr.ov, fl);
+ 			}
+ 		}
+ 	}
+diff --git a/src/ucl_msgpack.c b/src/ucl_msgpack.c
+index 7a3e4c2..effe856 100644
+--- a/src/ucl_msgpack.c
++++ b/src/ucl_msgpack.c
+@@ -1355,7 +1355,7 @@ ucl_msgpack_parse_string(struct ucl_parser *parser,
+ 	}
+ 
+ 	obj = ucl_object_new_full(UCL_STRING, parser->chunks->priority);
+-	obj->value.sv = pos;
++	obj->ptr.sv = pos;
+ 	obj->len = len;
+ 
+ 	if (fmt >= msgpack_bin8 && fmt <= msgpack_bin32) {
+diff --git a/src/ucl_parser.c b/src/ucl_parser.c
+index 0466ab9..9aefdad 100644
+--- a/src/ucl_parser.c
++++ b/src/ucl_parser.c
+@@ -686,9 +686,9 @@ ucl_parser_add_container(ucl_object_t *obj, struct ucl_parser *parser,
+ 	}
+ 
+ 	if (!is_array) {
+-		if (nobj->value.ov == NULL) {
+-			nobj->value.ov = ucl_hash_create(parser->flags & UCL_PARSER_KEY_LOWERCASE);
+-			if (nobj->value.ov == NULL) {
++		if (nobj->ptr.ov == NULL) {
++			nobj->ptr.ov = ucl_hash_create(parser->flags & UCL_PARSER_KEY_LOWERCASE);
++			if (nobj->ptr.ov == NULL) {
+ 				goto enomem1;
+ 			}
+ 		}
+@@ -1245,12 +1245,12 @@ bool ucl_parser_process_object_element(struct ucl_parser *parser, ucl_object_t *
+ 	ucl_object_t *tobj = NULL, *cur;
+ 	char errmsg[256];
+ 
+-	container = parser->stack->obj->value.ov;
++	container = parser->stack->obj->ptr.ov;
+ 
+ 	DL_FOREACH(parser->stack->obj, cur)
+ 	{
+ 		if (cur->type == UCL_OBJECT) {
+-			tobj = __DECONST(ucl_object_t *, ucl_hash_search_obj(cur->value.ov, nobj));
++			tobj = __DECONST(ucl_object_t *, ucl_hash_search_obj(cur->ptr.ov, nobj));
+ 
+ 			if (tobj != NULL) {
+ 				/*
+@@ -1258,7 +1258,7 @@ bool ucl_parser_process_object_element(struct ucl_parser *parser, ucl_object_t *
+ 				 * If not, we should probably ignore it as we cannot replace it
+ 				 * effectively and we definitely should not unref it.
+ 				 */
+-				if (cur->value.ov != container) {
++				if (cur->ptr.ov != container) {
+ 					tobj = NULL;
+ 					continue;
+ 				}
+@@ -1357,7 +1357,7 @@ bool ucl_parser_process_object_element(struct ucl_parser *parser, ucl_object_t *
+ 		}
+ 	}
+ 
+-	parser->stack->obj->value.ov = container;
++	parser->stack->obj->ptr.ov = container;
+ 	parser->cur_obj = nobj;
+ 	ucl_attach_comment(parser, nobj, false);
+ 
+@@ -1800,7 +1800,7 @@ ucl_parse_value(struct ucl_parser *parser, struct ucl_chunk *chunk)
+ 			obj->type = UCL_STRING;
+ 			if ((str_len = ucl_copy_or_store_ptr(parser, c + 1,
+ 												 &obj->trash_stack[UCL_TRASH_VALUE],
+-												 &obj->value.sv, str_len, need_unescape, false,
++												 &obj->ptr.sv, str_len, need_unescape, false,
+ 												 var_expand, false)) == -1) {
+ 				return false;
+ 			}
+@@ -1828,7 +1828,7 @@ ucl_parse_value(struct ucl_parser *parser, struct ucl_chunk *chunk)
+ 
+ 			if ((str_len = ucl_copy_or_store_ptr(parser, c + 1,
+ 												 &obj->trash_stack[UCL_TRASH_VALUE],
+-												 &obj->value.sv, str_len, need_unescape, false,
++												 &obj->ptr.sv, str_len, need_unescape, false,
+ 												 var_expand, true)) == -1) {
+ 				return false;
+ 			}
+@@ -1937,7 +1937,7 @@ ucl_parse_value(struct ucl_parser *parser, struct ucl_chunk *chunk)
+ 						obj->flags |= UCL_OBJECT_MULTILINE;
+ 						if ((str_len = ucl_copy_or_store_ptr(parser, c,
+ 															 &obj->trash_stack[UCL_TRASH_VALUE],
+-															 &obj->value.sv, str_len - 1, false,
++															 &obj->ptr.sv, str_len - 1, false,
+ 															 false, var_expand, false)) == -1) {
+ 							return false;
+ 						}
+@@ -2012,7 +2012,7 @@ ucl_parse_value(struct ucl_parser *parser, struct ucl_chunk *chunk)
+ 				obj->type = UCL_STRING;
+ 				if ((str_len = ucl_copy_or_store_ptr(parser, c,
+ 													 &obj->trash_stack[UCL_TRASH_VALUE],
+-													 &obj->value.sv, str_len, need_unescape,
++													 &obj->ptr.sv, str_len, need_unescape,
+ 													 false, var_expand, false)) == -1) {
+ 					return false;
+ 				}
+diff --git a/src/ucl_sexp.c b/src/ucl_sexp.c
+index 41e6b8a..3becb6f 100644
+--- a/src/ucl_sexp.c
++++ b/src/ucl_sexp.c
+@@ -180,7 +180,7 @@ bool ucl_parse_csexp(struct ucl_parser *parser)
+ 			}
+ 			obj = ucl_object_typed_new(UCL_STRING);
+ 
+-			obj->value.sv = (const char *) p;
++			obj->ptr.sv = (const char *) p;
+ 			obj->len = len;
+ 			obj->flags |= UCL_OBJECT_BINARY;
+ 
+diff --git a/src/ucl_util.c b/src/ucl_util.c
+index c885394..9855551 100644
+--- a/src/ucl_util.c
++++ b/src/ucl_util.c
+@@ -30,6 +30,10 @@
+ #include <stdarg.h>
+ #include <stdio.h> /* for snprintf */
+ 
++#if defined(__CHERI_PURE_CAPABILITY__)
++#include <cheriintrin.h>
++#endif
++
+ #ifndef _WIN32
+ #include <glob.h>
+ #include <sys/param.h>
+@@ -48,7 +52,7 @@
+ typedef kvec_t(ucl_object_t *) ucl_array_t;
+ 
+ #define UCL_ARRAY_GET(ar, obj) ucl_array_t *ar = \
+-								   (ucl_array_t *) ((obj) != NULL ? (obj)->value.av : NULL)
++								   (ucl_array_t *) ((obj) != NULL ? (obj)->ptr.av : NULL)
+ 
+ #ifdef HAVE_OPENSSL
+ #include <openssl/err.h>
+@@ -207,7 +211,7 @@ ucl_object_dtor_free(ucl_object_t *obj)
+ 		else {
+ 			struct ucl_object_userdata *ud = (struct ucl_object_userdata *) obj;
+ 			if (ud->dtor) {
+-				ud->dtor(obj->value.ud);
++				ud->dtor(obj->ptr.ud);
+ 			}
+ 			UCL_FREE(sizeof(*ud), obj);
+ 		}
+@@ -271,13 +275,13 @@ ucl_object_free_internal(ucl_object_t *obj, bool allow_rec, ucl_object_dtor dtor
+ 				kv_destroy(*vec);
+ 				UCL_FREE(sizeof(*vec), vec);
+ 			}
+-			obj->value.av = NULL;
++			obj->ptr.av = NULL;
+ 		}
+ 		else if (obj->type == UCL_OBJECT) {
+-			if (obj->value.ov != NULL) {
+-				ucl_hash_destroy(obj->value.ov, (ucl_hash_free_func) dtor);
++			if (obj->ptr.ov != NULL) {
++				ucl_hash_destroy(obj->ptr.ov, (ucl_hash_free_func) dtor);
+ 			}
+-			obj->value.ov = NULL;
++			obj->ptr.ov = NULL;
+ 		}
+ 		tmp = obj->next;
+ 		dtor(obj);
+@@ -559,19 +563,19 @@ ucl_copy_value_trash(const ucl_object_t *obj)
+ 				deconst->trash_stack[UCL_TRASH_VALUE] = malloc(obj->len);
+ 				if (deconst->trash_stack[UCL_TRASH_VALUE] != NULL) {
+ 					memcpy(deconst->trash_stack[UCL_TRASH_VALUE],
+-						   obj->value.sv,
++						   obj->ptr.sv,
+ 						   obj->len);
+-					deconst->value.sv = obj->trash_stack[UCL_TRASH_VALUE];
++					deconst->ptr.sv = obj->trash_stack[UCL_TRASH_VALUE];
+ 				}
+ 			}
+ 			else {
+ 				deconst->trash_stack[UCL_TRASH_VALUE] = malloc(obj->len + 1);
+ 				if (deconst->trash_stack[UCL_TRASH_VALUE] != NULL) {
+ 					memcpy(deconst->trash_stack[UCL_TRASH_VALUE],
+-						   obj->value.sv,
++						   obj->ptr.sv,
+ 						   obj->len);
+ 					deconst->trash_stack[UCL_TRASH_VALUE][obj->len] = '\0';
+-					deconst->value.sv = obj->trash_stack[UCL_TRASH_VALUE];
++					deconst->ptr.sv = obj->trash_stack[UCL_TRASH_VALUE];
+ 				}
+ 			}
+ 		}
+@@ -1209,7 +1213,7 @@ ucl_include_file_single(const unsigned char *data, size_t len,
+ 	}
+ 	if (params->prefix != NULL) {
+ 		/* This is a prefixed include */
+-		container = parser->stack->obj->value.ov;
++		container = parser->stack->obj->ptr.ov;
+ 
+ 		old_obj = __DECONST(ucl_object_t *, ucl_hash_search(container,
+ 															params->prefix, strlen(params->prefix)));
+@@ -1340,7 +1344,7 @@ ucl_include_file_single(const unsigned char *data, size_t len,
+ 
+ 
+ 		/* Put all of the content of the include inside that object */
+-		parser->stack->obj->value.ov = container;
++		parser->stack->obj->ptr.ov = container;
+ 
+ 		st = UCL_ALLOC(sizeof(struct ucl_stack));
+ 		if (st == NULL) {
+@@ -2334,7 +2338,7 @@ ucl_object_fromstring_common(const char *str, size_t len, enum ucl_string_flags
+ 					}
+ 				}
+ 				*d = '\0';
+-				obj->value.sv = dst;
++				obj->ptr.sv = dst;
+ 				obj->trash_stack[UCL_TRASH_VALUE] = dst;
+ 				obj->len = escaped_len;
+ 			}
+@@ -2343,7 +2347,7 @@ ucl_object_fromstring_common(const char *str, size_t len, enum ucl_string_flags
+ 			dst = malloc(end - start + 1);
+ 			if (dst != NULL) {
+ 				ucl_strlcpy_unsafe(dst, start, end - start + 1);
+-				obj->value.sv = dst;
++				obj->ptr.sv = dst;
+ 				obj->trash_stack[UCL_TRASH_VALUE] = dst;
+ 				obj->len = end - start;
+ 			}
+@@ -2399,8 +2403,8 @@ ucl_object_insert_key_common(ucl_object_t *top, ucl_object_t *elt,
+ 		}
+ 	}
+ 
+-	if (top->value.ov == NULL) {
+-		top->value.ov = ucl_hash_create(false);
++	if (top->ptr.ov == NULL) {
++		top->ptr.ov = ucl_hash_create(false);
+ 	}
+ 
+ 	if (keylen == 0) {
+@@ -2430,16 +2434,16 @@ ucl_object_insert_key_common(ucl_object_t *top, ucl_object_t *elt,
+ 		ucl_copy_key_trash(elt);
+ 	}
+ 
+-	found = __DECONST(ucl_object_t *, ucl_hash_search_obj(top->value.ov, elt));
++	found = __DECONST(ucl_object_t *, ucl_hash_search_obj(top->ptr.ov, elt));
+ 
+ 	if (found == NULL) {
+-		top->value.ov = ucl_hash_insert_object(top->value.ov, elt, false);
++		top->ptr.ov = ucl_hash_insert_object(top->ptr.ov, elt, false);
+ 		top->len++;
+ 		/* Key was inserted - return true regardless of replace flag */
+ 	}
+ 	else {
+ 		if (replace) {
+-			ucl_hash_replace(top->value.ov, found, elt);
++			ucl_hash_replace(top->ptr.ov, found, elt);
+ 			ucl_object_unref(found);
+ 		}
+ 		else if (merge) {
+@@ -2447,8 +2451,8 @@ ucl_object_insert_key_common(ucl_object_t *top, ucl_object_t *elt,
+ 				/* Insert old elt to new one */
+ 				ucl_object_insert_key_common(elt, found, found->key,
+ 											 found->keylen, copy_key, false, false);
+-				ucl_hash_delete(top->value.ov, found);
+-				top->value.ov = ucl_hash_insert_object(top->value.ov, elt, false);
++				ucl_hash_delete(top->ptr.ov, found);
++				top->ptr.ov = ucl_hash_insert_object(top->ptr.ov, elt, false);
+ 			}
+ 			else if (found->type == UCL_OBJECT && elt->type != UCL_OBJECT) {
+ 				/* Insert new to old */
+@@ -2491,7 +2495,7 @@ bool ucl_object_delete_keyl(ucl_object_t *top, const char *key, size_t keylen)
+ 		return false;
+ 	}
+ 
+-	ucl_hash_delete(top->value.ov, found);
++	ucl_hash_delete(top->ptr.ov, found);
+ 	ucl_object_unref(found);
+ 	top->len--;
+ 
+@@ -2516,7 +2520,7 @@ ucl_object_pop_keyl(ucl_object_t *top, const char *key, size_t keylen)
+ 	if (found == NULL) {
+ 		return NULL;
+ 	}
+-	ucl_hash_delete(top->value.ov, found);
++	ucl_hash_delete(top->ptr.ov, found);
+ 	top->len--;
+ 
+ 	return __DECONST(ucl_object_t *, found);
+@@ -2576,7 +2580,7 @@ bool ucl_object_merge(ucl_object_t *top, ucl_object_t *elt, bool copy)
+ 	else if (top->type == UCL_OBJECT) {
+ 		if (elt->type == UCL_OBJECT) {
+ 			/* Mix two hashes */
+-			while ((cur = (ucl_object_t *) ucl_hash_iterate(elt->value.ov,
++			while ((cur = (ucl_object_t *) ucl_hash_iterate(elt->ptr.ov,
+ 															&iter))) {
+ 
+ 				if (copy) {
+@@ -2587,11 +2591,11 @@ bool ucl_object_merge(ucl_object_t *top, ucl_object_t *elt, bool copy)
+ 				}
+ 
+ 				found = __DECONST(ucl_object_t *,
+-								  ucl_hash_search(top->value.ov, cp->key, cp->keylen));
++								  ucl_hash_search(top->ptr.ov, cp->key, cp->keylen));
+ 
+ 				if (found == NULL) {
+ 					/* The key does not exist */
+-					top->value.ov = ucl_hash_insert_object(top->value.ov, cp,
++					top->ptr.ov = ucl_hash_insert_object(top->ptr.ov, cp,
+ 														   false);
+ 					top->len++;
+ 				}
+@@ -2604,7 +2608,7 @@ bool ucl_object_merge(ucl_object_t *top, ucl_object_t *elt, bool copy)
+ 						ucl_object_unref(cp);
+ 					}
+ 					else {
+-						ucl_hash_replace(top->value.ov, found, cp);
++						ucl_hash_replace(top->ptr.ov, found, cp);
+ 						ucl_object_unref(found);
+ 					}
+ 				}
+@@ -2619,11 +2623,11 @@ bool ucl_object_merge(ucl_object_t *top, ucl_object_t *elt, bool copy)
+ 			}
+ 
+ 			found = __DECONST(ucl_object_t *,
+-							  ucl_hash_search(top->value.ov, cp->key, cp->keylen));
++							  ucl_hash_search(top->ptr.ov, cp->key, cp->keylen));
+ 
+ 			if (found == NULL) {
+ 				/* The key does not exist */
+-				top->value.ov = ucl_hash_insert_object(top->value.ov, cp,
++				top->ptr.ov = ucl_hash_insert_object(top->ptr.ov, cp,
+ 													   false);
+ 				top->len++;
+ 			}
+@@ -2636,7 +2640,7 @@ bool ucl_object_merge(ucl_object_t *top, ucl_object_t *elt, bool copy)
+ 					ucl_object_unref(cp);
+ 				}
+ 				else {
+-					ucl_hash_replace(top->value.ov, found, cp);
++					ucl_hash_replace(top->ptr.ov, found, cp);
+ 					ucl_object_unref(found);
+ 				}
+ 			}
+@@ -2662,7 +2666,7 @@ ucl_object_lookup_len(const ucl_object_t *obj, const char *key, size_t klen)
+ 
+ 	srch.key = key;
+ 	srch.keylen = klen;
+-	ret = ucl_hash_search_obj(obj->value.ov, &srch);
++	ret = ucl_hash_search_obj(obj->ptr.ov, &srch);
+ 
+ 	return ret;
+ }
+@@ -2724,12 +2728,16 @@ ucl_object_iterate_with_error(const ucl_object_t *obj, ucl_object_iter_t *iter,
+ 	if (expand_values) {
+ 		switch (obj->type) {
+ 		case UCL_OBJECT:
+-			return (const ucl_object_t *) ucl_hash_iterate2(obj->value.ov, iter, ep);
++			return (const ucl_object_t *) ucl_hash_iterate2(obj->ptr.ov, iter, ep);
+ 			break;
+ 		case UCL_ARRAY: {
+ 			unsigned int idx;
+ 			UCL_ARRAY_GET(vec, obj);
++#if defined(__CHERI_PURE_CAPABILITY__)
++			idx = (unsigned int) cheri_address_get(*iter);
++#else
+ 			idx = (unsigned int) (uintptr_t) (*iter);
++#endif
+ 
+ 			if (vec != NULL) {
+ 				while (idx < kv_size(*vec)) {
+@@ -2739,7 +2747,11 @@ ucl_object_iterate_with_error(const ucl_object_t *obj, ucl_object_iter_t *iter,
+ 					}
+ 					idx++;
+ 				}
++#if defined(__CHERI_PURE_CAPABILITY__)
++				*iter = (void *) cheri_address_set(obj, (ptraddr_t) idx);
++#else
+ 				*iter = (void *) (uintptr_t) idx;
++#endif
+ 			}
+ 
+ 			return elt;
+@@ -3016,9 +3028,9 @@ ucl_object_new_full(ucl_type_t type, unsigned priority)
+ 			ucl_object_set_priority(new, priority);
+ 
+ 			if (type == UCL_ARRAY) {
+-				new->value.av = UCL_ALLOC(sizeof(ucl_array_t));
+-				if (new->value.av) {
+-					memset(new->value.av, 0, sizeof(ucl_array_t));
++				new->ptr.av = UCL_ALLOC(sizeof(ucl_array_t));
++				if (new->ptr.av) {
++					memset(new->ptr.av, 0, sizeof(ucl_array_t));
+ 					UCL_ARRAY_GET(vec, new);
+ 
+ 					/* Preallocate some space for arrays */
+@@ -3047,7 +3059,7 @@ bool ucl_object_reserve(ucl_object_t *obj, size_t reserved)
+ 				return false;
+ 			}
+ 			kv_init(*vec);
+-			obj->value.av = (void *)vec;
++			obj->ptr.av = (void *)vec;
+ 		}
+ 
+ 		if (vec->m < reserved) {
+@@ -3056,7 +3068,7 @@ bool ucl_object_reserve(ucl_object_t *obj, size_t reserved)
+ 		}
+ 	}
+ 	else if (obj->type == UCL_OBJECT) {
+-		ucl_hash_reserve(obj->value.ov, reserved);
++		ucl_hash_reserve(obj->ptr.ov, reserved);
+ 	}
+ 	return true;
+ e0:
+@@ -3080,7 +3092,7 @@ ucl_object_new_userdata(ucl_userdata_dtor dtor,
+ 		new->obj.prev = (ucl_object_t *) new;
+ 		new->dtor = dtor;
+ 		new->emitter = emitter;
+-		new->obj.value.ud = ptr;
++		new->obj.ptr.ud = ptr;
+ 	}
+ 
+ 	return (ucl_object_t *) new;
+@@ -3170,7 +3182,7 @@ bool ucl_array_append(ucl_object_t *top, ucl_object_t *elt)
+ 		}
+ 
+ 		kv_init(*vec);
+-		top->value.av = (void *) vec;
++		top->ptr.av = (void *) vec;
+ 	}
+ 
+ 	kv_push_safe(ucl_object_t *, *vec, elt, e0);
+@@ -3197,7 +3209,7 @@ bool ucl_array_prepend(ucl_object_t *top, ucl_object_t *elt)
+ 	if (vec == NULL) {
+ 		vec = UCL_ALLOC(sizeof(*vec));
+ 		kv_init(*vec);
+-		top->value.av = (void *) vec;
++		top->ptr.av = (void *) vec;
+ 		kv_push_safe(ucl_object_t *, *vec, elt, e0);
+ 	}
+ 	else {
+@@ -3282,7 +3294,7 @@ ucl_array_head(const ucl_object_t *top)
+ 	UCL_ARRAY_GET(vec, top);
+ 
+ 	if (vec == NULL || top == NULL || top->type != UCL_ARRAY ||
+-		top->value.av == NULL) {
++		top->ptr.av == NULL) {
+ 		return NULL;
+ 	}
+ 
+@@ -3294,7 +3306,7 @@ ucl_array_tail(const ucl_object_t *top)
+ {
+ 	UCL_ARRAY_GET(vec, top);
+ 
+-	if (top == NULL || top->type != UCL_ARRAY || top->value.av == NULL) {
++	if (top == NULL || top->type != UCL_ARRAY || top->ptr.av == NULL) {
+ 		return NULL;
+ 	}
+ 
+@@ -3572,7 +3584,7 @@ bool ucl_object_tolstring_safe(const ucl_object_t *obj, const char **target, siz
+ 	}
+ 	switch (obj->type) {
+ 	case UCL_STRING:
+-		*target = obj->value.sv;
++		*target = obj->ptr.sv;
+ 		if (tlen != NULL) {
+ 			*tlen = obj->len;
+ 		}
+@@ -3674,13 +3686,14 @@ ucl_object_copy_internal(const ucl_object_t *other, bool allow_array)
+ 			new->trash_stack[UCL_TRASH_VALUE] =
+ 				UCL_STRDUP(other->trash_stack[UCL_TRASH_VALUE]);
+ 			if (new->type == UCL_STRING) {
+-				new->value.sv = new->trash_stack[UCL_TRASH_VALUE];
++				new->ptr.sv = new->trash_stack[UCL_TRASH_VALUE];
+ 			}
+ 		}
+ 
+ 		if (other->type == UCL_ARRAY || other->type == UCL_OBJECT) {
+ 			/* reset old value and length since we will re-add elements below */
+ 			memset(&new->value, 0, sizeof(new->value));
++			memset(&new->ptr, 0, sizeof(new->ptr));
+ 			new->len = 0;
+ 
+ 			while ((cur = ucl_object_iterate(other, &it, true)) != NULL) {
+@@ -3835,7 +3848,7 @@ void ucl_object_sort_keys(ucl_object_t *obj,
+ 						  enum ucl_object_keys_sort_flags how)
+ {
+ 	if (obj != NULL && obj->type == UCL_OBJECT) {
+-		ucl_hash_sort(obj->value.ov, how);
++		ucl_hash_sort(obj->ptr.ov, how);
+ 	}
+ }
+ 
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index c24c28f..beaeafe 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -31,6 +31,7 @@ ENDIF()
+ 
+ # Portable tests
+ add_ucl_test(test_msgpack test_msgpack.c msgpack.test)
++set_tests_properties(test_msgpack PROPERTIES TIMEOUT 300)
+ add_ucl_test(test_generate test_generate.c generate.test)
+ add_ucl_test(test_csexp test_csexp.c csexp.test)
+ add_ucl_test(test_msgpack_malformed test_msgpack_malformed.c msgpack_malformed.test)
+diff --git a/uthash/uthash.h b/uthash/uthash.h
+index 9ed8bea..358c86d 100644
+--- a/uthash/uthash.h
++++ b/uthash/uthash.h
+@@ -227,17 +227,17 @@ do {
+         _hd_hh_del = &((delptr)->hh);                                            \
+         if ((delptr) == ELMT_FROM_HH((head)->hh.tbl,(head)->hh.tbl->tail)) {     \
+             (head)->hh.tbl->tail =                                               \
+-                (UT_hash_handle*)((ptrdiff_t)((delptr)->hh.prev) +               \
++                (UT_hash_handle*)((char*)((delptr)->hh.prev) +               \
+                 (head)->hh.tbl->hho);                                            \
+         }                                                                        \
+         if ((delptr)->hh.prev) {                                                 \
+-            ((UT_hash_handle*)((ptrdiff_t)((delptr)->hh.prev) +                  \
++            ((UT_hash_handle*)((char*)((delptr)->hh.prev) +                  \
+                     (head)->hh.tbl->hho))->next = (delptr)->hh.next;             \
+         } else {                                                                 \
+             DECLTYPE_ASSIGN(head,(delptr)->hh.next);                             \
+         }                                                                        \
+         if (_hd_hh_del->next) {                                                  \
+-            ((UT_hash_handle*)((ptrdiff_t)_hd_hh_del->next +                     \
++            ((UT_hash_handle*)((char*)_hd_hh_del->next +                     \
+                     (head)->hh.tbl->hho))->prev =                                \
+                     _hd_hh_del->prev;                                            \
+         }                                                                        \

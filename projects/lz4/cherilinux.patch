@@ -1,0 +1,255 @@
+diff --git a/lib/lz4.c b/lib/lz4.c
+index a2f7abee..b945d6d0 100644
+--- a/lib/lz4.c
++++ b/lib/lz4.c
+@@ -944,7 +944,19 @@ LZ4_FORCE_INLINE int LZ4_compress_generic_validated(
+     const BYTE* ip = (const BYTE*)source;
+ 
+     U32 const startIndex = cctx->currentOffset;
+-    const BYTE* base = (const BYTE*)source - startIndex;
++#ifdef __CHERI_PURE_CAPABILITY__
++    /* AP21: `source - startIndex` is a virtual base pointer that lands before
++     * the `source` allocation; on CHERI that clears the capability tag and any
++     * later `base + matchIndex` deref faults (CHERITAG, si_code=0xa). Keep the
++     * base capability in-bounds (== source) and carry the virtual-base offset
++     * as a separate integer `baseAdj`. Indices are computed as
++     * `(ip - base) + baseAdj`; pointers as `base + (idx - baseAdj)`. */
++    const BYTE* const base = (const BYTE*)source;
++    U32 const baseAdj = startIndex;
++#else
++    const BYTE* const base = (const BYTE*)source - startIndex;
++    U32 const baseAdj = 0;
++#endif
+     const BYTE* lowLimit;
+ 
+     const LZ4_stream_t_internal* dictCtx = (const LZ4_stream_t_internal*) cctx->dictCtx;
+@@ -965,10 +977,24 @@ LZ4_FORCE_INLINE int LZ4_compress_generic_validated(
+ 
+     /* the dictCtx currentOffset is indexed on the start of the dictionary,
+      * while a dictionary in the current context precedes the currentOffset */
++#ifdef __CHERI_PURE_CAPABILITY__
++    /* AP21: dictBase is a virtual base positioned before the dictionary
++     * allocation. Keep it in-bounds at dictEnd (dictionary+dictSize, a
++     * representable one-past-end capability) and carry the offset as an integer
++     * `dictBaseAdj`; matches are re-derived as dictBase + (idx - dictBaseAdj),
++     * which lands back inside [dictionary, dictEnd). */
++    const BYTE* const dictBase = (dictionary == NULL) ? NULL :
++                            dictionary + dictSize;
++    U32 const dictBaseAdj = (dictionary == NULL) ? 0 :
++                            (dictDirective == usingDictCtx) ?
++                             dictCtx->currentOffset : startIndex;
++#else
+     const BYTE* dictBase = (dictionary == NULL) ? NULL :
+                            (dictDirective == usingDictCtx) ?
+                             dictionary + dictSize - dictCtx->currentOffset :
+                             dictionary + dictSize - startIndex;
++    U32 const dictBaseAdj = 0;
++#endif
+ 
+     BYTE* op = (BYTE*) dest;
+     BYTE* const olimit = op + maxOutputSize;
+@@ -1044,7 +1070,7 @@ LZ4_FORCE_INLINE int LZ4_compress_generic_validated(
+             int searchMatchNb = acceleration << LZ4_skipTrigger;
+             do {
+                 U32 const h = forwardH;
+-                U32 const current = (U32)(forwardIp - base);
++                U32 const current = (U32)(forwardIp - base) + baseAdj;
+                 U32 matchIndex = LZ4_getIndexOnHash(h, cctx->hashTable, tableType);
+                 assert(matchIndex <= current);
+                 assert(forwardIp - base < (ptrdiff_t)(2 GB - 1));
+@@ -1060,11 +1086,11 @@ LZ4_FORCE_INLINE int LZ4_compress_generic_validated(
+                         /* there was no match, try the dictionary */
+                         assert(tableType == byU32);
+                         matchIndex = LZ4_getIndexOnHash(h, dictCtx->hashTable, byU32);
+-                        match = dictBase + matchIndex;
++                        match = dictBase + (ptrdiff_t)(int)(matchIndex - dictBaseAdj);
+                         matchIndex += dictDelta;   /* make dictCtx index comparable with current context */
+                         lowLimit = dictionary;
+                     } else {
+-                        match = base + matchIndex;
++                        match = base + (ptrdiff_t)(int)(matchIndex - baseAdj);
+                         lowLimit = (const BYTE*)source;
+                     }
+                 } else if (dictDirective == usingExtDict) {
+@@ -1072,14 +1098,14 @@ LZ4_FORCE_INLINE int LZ4_compress_generic_validated(
+                         DEBUGLOG(7, "extDict candidate: matchIndex=%5u  <  startIndex=%5u", matchIndex, startIndex);
+                         assert(startIndex - matchIndex >= MINMATCH);
+                         assert(dictBase);
+-                        match = dictBase + matchIndex;
++                        match = dictBase + (ptrdiff_t)(int)(matchIndex - dictBaseAdj);
+                         lowLimit = dictionary;
+                     } else {
+-                        match = base + matchIndex;
++                        match = base + (ptrdiff_t)(int)(matchIndex - baseAdj);
+                         lowLimit = (const BYTE*)source;
+                     }
+                 } else {   /* single continuous memory segment */
+-                    match = base + matchIndex;
++                    match = base + (ptrdiff_t)(int)(matchIndex - baseAdj);
+                 }
+                 forwardH = LZ4_hashPosition(forwardIp, tableType);
+                 LZ4_putIndexOnHash(current, h, cctx->hashTable, tableType);
+@@ -1237,7 +1263,7 @@ _next_match:
+             if (tableType == byPtr) {
+                 LZ4_putPositionOnHash(ip-2, h, cctx->hashTable, byPtr);
+             } else {
+-                U32 const idx = (U32)((ip-2) - base);
++                U32 const idx = (U32)((ip-2) - base) + baseAdj;
+                 LZ4_putIndexOnHash(idx, h, cctx->hashTable, tableType);
+         }   }
+ 
+@@ -1253,7 +1279,7 @@ _next_match:
+         } else {   /* byU32, byU16 */
+ 
+             U32 const h = LZ4_hashPosition(ip, tableType);
+-            U32 const current = (U32)(ip-base);
++            U32 const current = (U32)(ip-base) + baseAdj;
+             U32 matchIndex = LZ4_getIndexOnHash(h, cctx->hashTable, tableType);
+             assert(matchIndex < current);
+             if (dictDirective == usingDictCtx) {
+@@ -1261,24 +1287,24 @@ _next_match:
+                     /* there was no match, try the dictionary */
+                     assert(tableType == byU32);
+                     matchIndex = LZ4_getIndexOnHash(h, dictCtx->hashTable, byU32);
+-                    match = dictBase + matchIndex;
++                    match = dictBase + (ptrdiff_t)(int)(matchIndex - dictBaseAdj);
+                     lowLimit = dictionary;   /* required for match length counter */
+                     matchIndex += dictDelta;
+                 } else {
+-                    match = base + matchIndex;
++                    match = base + (ptrdiff_t)(int)(matchIndex - baseAdj);
+                     lowLimit = (const BYTE*)source;  /* required for match length counter */
+                 }
+             } else if (dictDirective==usingExtDict) {
+                 if (matchIndex < startIndex) {
+                     assert(dictBase);
+-                    match = dictBase + matchIndex;
++                    match = dictBase + (ptrdiff_t)(int)(matchIndex - dictBaseAdj);
+                     lowLimit = dictionary;   /* required for match length counter */
+                 } else {
+-                    match = base + matchIndex;
++                    match = base + (ptrdiff_t)(int)(matchIndex - baseAdj);
+                     lowLimit = (const BYTE*)source;   /* required for match length counter */
+                 }
+             } else {   /* single memory segment */
+-                match = base + matchIndex;
++                match = base + (ptrdiff_t)(int)(matchIndex - baseAdj);
+             }
+             LZ4_putIndexOnHash(current, h, cctx->hashTable, tableType);
+             assert(matchIndex < current);
+diff --git a/lib/lz4hc.c b/lib/lz4hc.c
+index 4d8c36a6..dbdecc28 100644
+--- a/lib/lz4hc.c
++++ b/lib/lz4hc.c
+@@ -116,6 +116,22 @@ static cParams_t LZ4HC_getCLevelParams(int cLevel)
+ }
+ 
+ 
++/* AP21/AP22: virtual-base match-pointer reconstruction.
++ * Upstream computes match pointers as `prefixStart - dictLimit + idx`, whose
++ * intermediate `prefixStart - dictLimit` lands before the prefix allocation.
++ * On CHERI purecap that clears the capability tag, so the subsequent deref
++ * (LZ4_read32 / LZ4_count) faults with CHERITAG (si_code=0xa). Reassociate so
++ * the in-bounds `prefixStart` capability is the arithmetic base and only an
++ * integer offset (idx - dictLimit) is added. Algebraically identical on
++ * non-CHERI (produces the same address); guarded per project rules. */
++#ifdef __CHERI_PURE_CAPABILITY__
++#  define LZ4HC_VBASE(prefixStart, dictLimit, idx) \
++    ((prefixStart) + (ptrdiff_t)(int)((U32)(idx) - (U32)(dictLimit)))
++#else
++#  define LZ4HC_VBASE(prefixStart, dictLimit, idx) \
++    ((prefixStart) - (dictLimit) + (idx))
++#endif
++
+ /*===   Hashing   ===*/
+ #define LZ4HC_HASHSIZE 4
+ #define HASH_FUNCTION(i)      (((i) * 2654435761U) >> ((MINMATCH*8)-LZ4HC_HASH_LOG))
+@@ -373,7 +389,7 @@ LZ4HC_match_t LZ4HC_searchExtDict(const BYTE* ip, U32 ipIndex,
+     if (lDictMatchIndex>0)
+         DEBUGLOG(7, "lDictEndIndex = %zu, lDictMatchIndex = %u", lDictEndIndex, lDictMatchIndex);
+     while (ipIndex - matchIndex <= LZ4_DISTANCE_MAX && nbAttempts--) {
+-        const BYTE* const matchPtr = dictCtx->prefixStart - dictCtx->dictLimit + lDictMatchIndex;
++        const BYTE* const matchPtr = LZ4HC_VBASE(dictCtx->prefixStart, dictCtx->dictLimit, lDictMatchIndex);
+ 
+         if (LZ4_read32(matchPtr) == LZ4_read32(ip)) {
+             int mlt;
+@@ -431,7 +447,7 @@ static LZ4HC_match_t LZ4MID_searchExtDict(const BYTE* ip, U32 ipIndex,
+         U32 m8Index = l8DictMatchIndex + gDictEndIndex - (U32)lDictEndIndex;
+         assert(lDictEndIndex <= 1 GB);
+         if (ipIndex - m8Index <= LZ4_DISTANCE_MAX) {
+-            const BYTE* const matchPtr = dictCtx->prefixStart - dictCtx->dictLimit + l8DictMatchIndex;
++            const BYTE* const matchPtr = LZ4HC_VBASE(dictCtx->prefixStart, dictCtx->dictLimit, l8DictMatchIndex);
+             const size_t safeLen = MIN(lDictEndIndex - l8DictMatchIndex, (size_t)(iHighLimit - ip));
+             int mlt = (int)LZ4_count(ip, matchPtr, ip + safeLen);
+             if (mlt >= MINMATCH) {
+@@ -449,7 +465,7 @@ static LZ4HC_match_t LZ4MID_searchExtDict(const BYTE* ip, U32 ipIndex,
+     {   U32 l4DictMatchIndex = hash4Table[LZ4MID_hash4Ptr(ip)];
+         U32 m4Index = l4DictMatchIndex + gDictEndIndex - (U32)lDictEndIndex;
+         if (ipIndex - m4Index <= LZ4_DISTANCE_MAX) {
+-            const BYTE* const matchPtr = dictCtx->prefixStart - dictCtx->dictLimit + l4DictMatchIndex;
++            const BYTE* const matchPtr = LZ4HC_VBASE(dictCtx->prefixStart, dictCtx->dictLimit, l4DictMatchIndex);
+             const size_t safeLen = MIN(lDictEndIndex - l4DictMatchIndex, (size_t)(iHighLimit - ip));
+             int mlt = (int)LZ4_count(ip, matchPtr, ip + safeLen);
+             if (mlt >= MINMATCH) {
+@@ -578,7 +594,11 @@ static int LZ4MID_compress (
+             if (ipIndex - pos8 <= LZ4_DISTANCE_MAX) {
+                 /* match candidate found */
+                 if (pos8 >= prefixIdx) {
+-                    const BYTE* const matchPtr = prefixPtr + pos8 - prefixIdx;
++                    /* AP22: parenthesize so the in-bounds `prefixPtr` capability
++                     * is the base; the left-associative `prefixPtr + pos8` would
++                     * form an out-of-bounds pointer (index pos8 can be ~GB) and
++                     * clear the tag on CHERI, faulting on the LZ4_count deref. */
++                    const BYTE* const matchPtr = prefixPtr + (pos8 - prefixIdx);
+                     assert(matchPtr < ip);
+                     matchLength = LZ4_count(ip, matchPtr, matchlimit);
+                     if (matchLength >= MINMATCH) {
+@@ -902,7 +922,7 @@ LZ4HC_InsertAndGetWiderMatch (
+     const U32 lowestMatchIndex = (withinStartDistance) ? hc4->lowLimit : ipIndex - LZ4_DISTANCE_MAX;
+     const BYTE* const dictStart = hc4->dictStart;
+     const U32 dictIdx = hc4->lowLimit;
+-    const BYTE* const dictEnd = dictStart + prefixIdx - dictIdx;
++    const BYTE* const dictEnd = LZ4HC_VBASE(dictStart, dictIdx, prefixIdx);
+     int const lookBackLength = (int)(ip-iLowLimit);
+     int nbAttempts = maxNbAttempts;
+     U32 matchChainPos = 0;
+@@ -1072,7 +1092,7 @@ LZ4HC_InsertAndGetWiderMatch (
+         matchIndex = dictMatchIndex + lowestMatchIndex - (U32)dictEndOffset;
+         if (dictMatchIndex>0) DEBUGLOG(7, "dictEndOffset = %zu, dictMatchIndex = %u => relative matchIndex = %i", dictEndOffset, dictMatchIndex, (int)dictMatchIndex - (int)dictEndOffset);
+         while (ipIndex - matchIndex <= LZ4_DISTANCE_MAX && nbAttempts--) {
+-            const BYTE* const matchPtr = dictCtx->prefixStart - dictCtx->dictLimit + dictMatchIndex;
++            const BYTE* const matchPtr = LZ4HC_VBASE(dictCtx->prefixStart, dictCtx->dictLimit, dictMatchIndex);
+ 
+             if (LZ4_read32(matchPtr) == pattern) {
+                 int mlt;
+@@ -2185,7 +2205,7 @@ int LZ4_compressHC2_limitedOutput_continue (void* LZ4HC_Data, const char* src, c
+ char* LZ4_slideInputBufferHC(void* LZ4HC_Data)
+ {
+     LZ4HC_CCtx_internal* const s = &((LZ4_streamHC_t*)LZ4HC_Data)->internal_donotuse;
+-    const BYTE* const bufferStart = s->prefixStart - s->dictLimit + s->lowLimit;
++    const BYTE* const bufferStart = LZ4HC_VBASE(s->prefixStart, s->dictLimit, s->lowLimit);
+     LZ4_resetStreamHC_fast((LZ4_streamHC_t*)LZ4HC_Data, s->compressionLevel);
+     /* ugly conversion trick, required to evade (const char*) -> (char*) cast-qual warning :( */
+     return (char*)(uptrval)bufferStart;
+diff --git a/tests/fuzzer.c b/tests/fuzzer.c
+index c1e3bc0d..81c3f394 100644
+--- a/tests/fuzzer.c
++++ b/tests/fuzzer.c
+@@ -189,8 +189,15 @@ static int FUZ_AddressOverflow(void)
+ 
+     DISPLAY("Overflow tests : ");
+ 
+-    /* Only possible in 32-bits */
+-    if (sizeof(void*)==8) {
++    /* Only possible in 32-bits.
++     * AP11: the original gate `sizeof(void*)==8` means "64-bit address space,
++     * skip". On CHERI purecap a pointer is a 16-byte capability, so `==8` is
++     * false and this 32-bit-only address-overflow test would otherwise run on
++     * a 64-bit address space, reading far past a small buffer (CHERI fault).
++     * `>=8` faithfully captures "pointer is wider than 32-bit" (address-space
++     * overflow is impossible), matching the author's intent on all non-32-bit
++     * targets. Test-only; no change to library coverage. */
++    if (sizeof(void*)>=8) {
+         DISPLAY("64 bits mode : no overflow \n");
+         fflush(stdout);
+         return 0;

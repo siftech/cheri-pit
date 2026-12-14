@@ -1,0 +1,15 @@
+# cheri-linux base image digest pin (FB-F determinism).
+#
+# When EMPTY (the default), pd_ensure_base (scripts/lib/port-docker.sh) builds the base locally
+# from infra/base/Dockerfile, build-iff-absent. Validation is then deterministic per-machine but
+# the base can drift between machines.
+#
+# To pin the base across machines/CI: publish it to a registry and record its immutable digest
+# reference here as the first non-comment line, e.g.
+#
+#     ghcr.io/siftech/cheri-linux@sha256:<64-hex>
+#
+# Then pd_ensure_base pulls that exact image and tags it cheri-linux:latest everywhere — validator,
+# batch tester, and CI all build ports against identical bytes. `--rebuild-base` rebuilds from
+# source and is the deliberate, visible action that supersedes the pin (update this file after
+# republishing).

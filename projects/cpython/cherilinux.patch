@@ -1,0 +1,1429 @@
+diff --git a/Include/internal/pycore_call.h b/Include/internal/pycore_call.h
+index c92028a0129..6be6a48d103 100644
+--- a/Include/internal/pycore_call.h
++++ b/Include/internal/pycore_call.h
+@@ -126,7 +126,14 @@ _PyVectorcall_FunctionInline(PyObject *callable)
+     assert(offset > 0);
+ 
+     vectorcallfunc ptr;
+-    memcpy(&ptr, (char *) callable + offset, sizeof(ptr));
++    char *src = (char *) callable + offset;
++#if defined(__CHERI_PURE_CAPABILITY__)
++    /* The vectorcall slot is a properly-aligned function pointer field
++     * within the object struct.  Hint alignment so the compiler uses a
++     * tag-preserving capability load. */
++    src = __builtin_assume_aligned(src, _Alignof(vectorcallfunc));
++#endif
++    memcpy(&ptr, src, sizeof(ptr));
+     return ptr;
+ }
+ 
+diff --git a/Include/internal/pycore_ceval.h b/Include/internal/pycore_ceval.h
+index 043f5957d48..e2aee4fb7d4 100644
+--- a/Include/internal/pycore_ceval.h
++++ b/Include/internal/pycore_ceval.h
+@@ -288,7 +288,13 @@ static inline int
+ _Py_eval_breaker_bit_is_set(PyThreadState *tstate, uintptr_t bit)
+ {
+     uintptr_t b = _Py_atomic_load_uintptr_relaxed(&tstate->eval_breaker);
++#if defined(__CHERI_PURE_CAPABILITY__)
++    /* AP50: both b and bit are uintptr_t (capability-typed on CHERI).
++     * Cast to ptraddr_t for the bitwise AND to avoid provenance ambiguity. */
++    return ((ptraddr_t)b & (ptraddr_t)bit) != 0;
++#else
+     return (b & bit) != 0;
++#endif
+ }
+ 
+ // Free-threaded builds use these functions to set or unset a bit on all
+diff --git a/Include/internal/pycore_code.h b/Include/internal/pycore_code.h
+index 1fb8cc473c6..c383064aad8 100644
+--- a/Include/internal/pycore_code.h
++++ b/Include/internal/pycore_code.h
+@@ -311,8 +311,10 @@ extern int _PyLineTable_PreviousAddressRange(PyCodeAddressRange *range);
+ /** API for executors */
+ extern void _PyCode_Clear_Executors(PyCodeObject *code);
+ 
+-#ifdef Py_GIL_DISABLED
++#if defined(Py_GIL_DISABLED) || defined(__CHERI_PURE_CAPABILITY__)
+ // gh-115999 tracks progress on addressing this.
++// CHERI: inline cache uses uint16_t slots; storing 16-byte capabilities
++// at non-16-byte-aligned offsets clears the tag (AP12).
+ #define ENABLE_SPECIALIZATION 0
+ #else
+ #define ENABLE_SPECIALIZATION 1
+@@ -427,7 +429,20 @@ write_u64(uint16_t *p, uint64_t val)
+ static inline void
+ write_obj(uint16_t *p, PyObject *val)
+ {
++#if defined(__CHERI_PURE_CAPABILITY__)
++    /* AP12/AP49: the inline-cache object slot is uint16_t[4] = 8 bytes and sits
++     * at 2-byte granularity in co_code_adaptive, so it cannot hold a 16-byte
++     * capability.  The adaptive specializer that populates it is disabled on
++     * purecap (ENABLE_SPECIALIZATION=0), so this never runs; store only the
++     * 8-byte address, which fits the slot and avoids an underaligned/oversized
++     * capability store.  If the specializer were ever re-enabled, read_obj would
++     * return a non-dereferenceable pointer that faults loudly rather than
++     * silently stripping a tag. */
++    uint64_t addr = (uint64_t)(uintptr_t)val;
++    memcpy(p, &addr, sizeof(addr));
++#else
+     memcpy(p, &val, sizeof(val));
++#endif
+ }
+ 
+ static inline uint16_t
+@@ -456,7 +471,16 @@ static inline PyObject *
+ read_obj(uint16_t *p)
+ {
+     PyObject *val;
++#if defined(__CHERI_PURE_CAPABILITY__)
++    /* AP12/AP49: see write_obj.  The 8-byte inline-cache slot cannot carry a
++     * capability and the specializer is disabled on purecap, so read only the
++     * address bits and rebuild a DDC-derived pointer (never dereferenced here). */
++    uint64_t addr;
++    memcpy(&addr, p, sizeof(addr));
++    val = (PyObject *)(uintptr_t)addr;
++#else
+     memcpy(&val, p, sizeof(val));
++#endif
+     return val;
+ }
+ 
+diff --git a/Include/internal/pycore_dict.h b/Include/internal/pycore_dict.h
+index 36da498db2c..e9d313d6a1d 100644
+--- a/Include/internal/pycore_dict.h
++++ b/Include/internal/pycore_dict.h
+@@ -211,7 +211,17 @@ struct _dictvalues {
+ static inline void* _DK_ENTRIES(PyDictKeysObject *dk) {
+     int8_t *indices = (int8_t*)(dk->dk_indices);
+     size_t index = (size_t)1 << dk->dk_log2_index_bytes;
++#ifdef __CHERI_PURE_CAPABILITY__
++    /* AP37: Dict entries contain PyObject* (16-byte capabilities on CHERI).
++     * When the index table is small (dk_log2_index_bytes < 4), the entries
++     * start at an address that is not 16-byte aligned, causing BUS_ADRALN.
++     * Round up to _Alignof(void*) = 16. */
++    size_t raw = (size_t)(void *)(&indices[index]);
++    raw = (raw + (_Alignof(void*) - 1)) & ~(_Alignof(void*) - 1);
++    return (void *)__builtin_cheri_address_set(indices, raw);
++#else
+     return (&indices[index]);
++#endif
+ }
+ 
+ static inline PyDictKeyEntry* DK_ENTRIES(PyDictKeysObject *dk) {
+diff --git a/Include/internal/pycore_dtoa.h b/Include/internal/pycore_dtoa.h
+index e4222c5267d..cc0b0e1d425 100644
+--- a/Include/internal/pycore_dtoa.h
++++ b/Include/internal/pycore_dtoa.h
+@@ -48,7 +48,14 @@ struct _dtoa_state {
+     struct Bigint *p5s[Bigint_Pow5size];
+     // XXX This should be freed during runtime fini.
+     struct Bigint *freelist[Bigint_Kmax+1];
++#ifdef __CHERI_PURE_CAPABILITY__
++    /* AP36: Bigint contains a 16-byte pointer (next), so pool allocations
++     * must be 16-byte aligned.  Force the array to _Alignof(void*) = 16
++     * (double is only 8-byte aligned). */
++    _Alignas(_Alignof(void*)) double preallocated[Bigint_PREALLOC_SIZE];
++#else
+     double preallocated[Bigint_PREALLOC_SIZE];
++#endif
+     double *preallocated_next;
+ };
+ #define _dtoa_state_INIT(INTERP) \
+diff --git a/Include/internal/pycore_gc.h b/Include/internal/pycore_gc.h
+index 357177bcd6f..1afd66bc743 100644
+--- a/Include/internal/pycore_gc.h
++++ b/Include/internal/pycore_gc.h
+@@ -187,7 +187,14 @@ static inline PyGC_Head* _PyGCHead_PREV(PyGC_Head *gc) {
+ static inline void _PyGCHead_SET_PREV(PyGC_Head *gc, PyGC_Head *prev) {
+     uintptr_t uprev = (uintptr_t)prev;
+     assert((uprev & ~_PyGC_PREV_MASK) == 0);
++#if defined(__CHERI_PURE_CAPABILITY__)
++    /* AP50: extract flag bits as integer, OR with pointer capability
++     * to avoid binary expression on two capability-typed operands. */
++    ptraddr_t flags = (ptraddr_t)(gc->_gc_prev & ~_PyGC_PREV_MASK);
++    gc->_gc_prev = uprev | flags;
++#else
+     gc->_gc_prev = ((gc->_gc_prev & ~_PyGC_PREV_MASK) | uprev);
++#endif
+ }
+ 
+ static inline int _PyGC_FINALIZED(PyObject *op) {
+diff --git a/Include/internal/pycore_long.h b/Include/internal/pycore_long.h
+index ff7d9afc03a..5a98adcee27 100644
+--- a/Include/internal/pycore_long.h
++++ b/Include/internal/pycore_long.h
+@@ -203,7 +203,14 @@ static inline int
+ _PyLong_BothAreCompact(const PyLongObject* a, const PyLongObject* b) {
+     assert(PyLong_Check(a));
+     assert(PyLong_Check(b));
++#if defined(__CHERI_PURE_CAPABILITY__)
++    /* AP50: lv_tag is uintptr_t (capability-typed on CHERI).  Cast to
++     * ptraddr_t before bitwise OR to avoid provenance ambiguity. */
++    return ((ptraddr_t)a->long_value.lv_tag | (ptraddr_t)b->long_value.lv_tag)
++           < (2 << NON_SIZE_BITS);
++#else
+     return (a->long_value.lv_tag | b->long_value.lv_tag) < (2 << NON_SIZE_BITS);
++#endif
+ }
+ 
+ static inline bool
+diff --git a/Include/internal/pycore_obmalloc.h b/Include/internal/pycore_obmalloc.h
+index 9140d8f08f0..0a7fdeb23d4 100644
+--- a/Include/internal/pycore_obmalloc.h
++++ b/Include/internal/pycore_obmalloc.h
+@@ -537,7 +537,17 @@ struct _obmalloc_mgmt {
+ 
+ */
+ 
+-#if SIZEOF_VOID_P == 8
++#if defined(__CHERI_PURE_CAPABILITY__) && SIZEOF_VOID_P == 16
++
++/* CHERI purecap: void* is 128-bit capability but the virtual address
++ * space is still 64-bit.  Treat as 64-bit for radix tree purposes. */
++#define POINTER_BITS 64
++#define IGNORE_BITS 0
++
++/* use the top and mid layers of the radix tree */
++#define USE_INTERIOR_NODES
++
++#elif SIZEOF_VOID_P == 8
+ 
+ /* number of bits in a pointer */
+ #define POINTER_BITS 64
+diff --git a/Include/internal/pycore_pyhash.h b/Include/internal/pycore_pyhash.h
+index 0ce08900e96..420a6b9955d 100644
+--- a/Include/internal/pycore_pyhash.h
++++ b/Include/internal/pycore_pyhash.h
+@@ -9,6 +9,15 @@
+ static inline Py_hash_t
+ _Py_HashPointerRaw(const void *ptr)
+ {
++#if defined(__CHERI_PURE_CAPABILITY__)
++    /* CHERI purecap: extract the 64-bit address from the 128-bit capability.
++     * Py_hash_t is Py_ssize_t (8 bytes), not pointer-sized. */
++    ptraddr_t x = (ptraddr_t)(__builtin_cheri_address_get(ptr));
++    _Static_assert(sizeof(x) == sizeof(Py_hash_t),
++                   "sizeof(x) == sizeof(Py_hash_t)");
++    x = (x >> 4) | (x << (8 * sizeof(ptraddr_t) - 4));
++    return (Py_hash_t)x;
++#else
+     uintptr_t x = (uintptr_t)ptr;
+     Py_BUILD_ASSERT(sizeof(x) == sizeof(ptr));
+ 
+@@ -18,6 +27,7 @@ _Py_HashPointerRaw(const void *ptr)
+ 
+     Py_BUILD_ASSERT(sizeof(x) == sizeof(Py_hash_t));
+     return (Py_hash_t)x;
++#endif
+ }
+ 
+ // Export for '_datetime' shared extension
+diff --git a/Include/internal/pycore_pymem.h b/Include/internal/pycore_pymem.h
+index dd6b0762370..9546eb3e185 100644
+--- a/Include/internal/pycore_pymem.h
++++ b/Include/internal/pycore_pymem.h
+@@ -89,7 +89,14 @@ extern int _PyMem_SetDefaultAllocator(
+ static inline int _PyMem_IsPtrFreed(const void *ptr)
+ {
+     uintptr_t value = (uintptr_t)ptr;
+-#if SIZEOF_VOID_P == 8
++#if defined(__CHERI_PURE_CAPABILITY__) && SIZEOF_VOID_P == 16
++    /* CHERI purecap: compare the 64-bit address component of the capability. */
++    ptraddr_t addr = __builtin_cheri_address_get((void *)value);
++    return (addr == 0
++            || addr == (ptraddr_t)0xCDCDCDCDCDCDCDCD
++            || addr == (ptraddr_t)0xDDDDDDDDDDDDDDDD
++            || addr == (ptraddr_t)0xFDFDFDFDFDFDFDFD);
++#elif SIZEOF_VOID_P == 8
+     return (value == 0
+             || value == (uintptr_t)0xCDCDCDCDCDCDCDCD
+             || value == (uintptr_t)0xDDDDDDDDDDDDDDDD
+diff --git a/Include/internal/pycore_pythread.h b/Include/internal/pycore_pythread.h
+index 3610c6254db..3ece41cfa43 100644
+--- a/Include/internal/pycore_pythread.h
++++ b/Include/internal/pycore_pythread.h
+@@ -124,6 +124,15 @@ typedef Py_uintptr_t PyThread_handle_t;
+ 
+ PyAPI_FUNC(PyThread_ident_t) PyThread_get_thread_ident_ex(void);
+ 
++#if defined(__CHERI_PURE_CAPABILITY__)
++/* AP01/AP15 (CHERI purecap): a thread ident is the pthread_t ADDRESS, which
++ * cannot reconstruct the pthread_t CAPABILITY on a null-DDC target.  Recover a
++ * live pthread_t (returned as a void* == struct __pthread*) for an ident that
++ * the thread layer has registered (every CPython thread, incl. the main one).
++ * Returns 1 and sets *out_handle on success, 0 if the ident is unknown. */
++extern int _Py_pthread_ident_to_handle(PyThread_ident_t ident, void **out_handle);
++#endif
++
+ /* Thread joining APIs.
+  *
+  * These APIs have a strict contract:
+diff --git a/Include/internal/pycore_qsbr.h b/Include/internal/pycore_qsbr.h
+index 20e643e172b..ab891471380 100644
+--- a/Include/internal/pycore_qsbr.h
++++ b/Include/internal/pycore_qsbr.h
+@@ -60,7 +60,14 @@ struct _qsbr_thread_state {
+ // Padding to avoid false sharing
+ struct _qsbr_pad {
+     struct _qsbr_thread_state qsbr;
++#if defined(__CHERI_PURE_CAPABILITY__)
++    /* CHERI purecap: _qsbr_thread_state contains 3 pointers (16 bytes each)
++     * plus scalars, exceeding 64 bytes.  Use 128-byte pad to avoid false
++     * sharing while accommodating larger struct. */
++    char __padding[128 - sizeof(struct _qsbr_thread_state)];
++#else
+     char __padding[64 - sizeof(struct _qsbr_thread_state)];
++#endif
+ };
+ 
+ // Per-interpreter state
+diff --git a/Include/internal/pycore_tracemalloc.h b/Include/internal/pycore_tracemalloc.h
+index f70d47074f8..82b4c0f8aa6 100644
+--- a/Include/internal/pycore_tracemalloc.h
++++ b/Include/internal/pycore_tracemalloc.h
+@@ -36,6 +36,14 @@ struct _PyTraceMalloc_Config {
+ 
+ /* Pack the frame_t structure to reduce the memory footprint on 64-bit
+    architectures: 12 bytes instead of 16. */
++#if defined(__CHERI_PURE_CAPABILITY__)
++/* AP37: Do not pack on CHERI — the PyObject* field requires 16-byte
++ * capability alignment.  Packing would misalign it, causing traps. */
++struct tracemalloc_frame {
++    PyObject *filename;
++    unsigned int lineno;
++};
++#else
+ #if defined(_MSC_VER)
+ #pragma pack(push, 4)
+ #endif
+@@ -53,6 +61,7 @@ tracemalloc_frame {
+ #ifdef _MSC_VER
+ #pragma pack(pop)
+ #endif
++#endif /* __CHERI_PURE_CAPABILITY__ */
+ 
+ struct tracemalloc_traceback {
+     Py_uhash_t hash;
+diff --git a/Include/longobject.h b/Include/longobject.h
+index 19104cd9d1b..3dfbf117714 100644
+--- a/Include/longobject.h
++++ b/Include/longobject.h
+@@ -79,6 +79,11 @@ PyLong_AsPid(PyObject *obj)
+ #elif defined(SIZEOF_LONG_LONG) && SIZEOF_VOID_P == SIZEOF_LONG_LONG
+ #  define _Py_PARSE_INTPTR "L"
+ #  define _Py_PARSE_UINTPTR "K"
++#elif defined(__CHERI_PURE_CAPABILITY__) && SIZEOF_VOID_P == 16
++   /* CHERI purecap: void* is a 128-bit capability; use long long format
++    * (closest integer size to the 64-bit address component). */
++#  define _Py_PARSE_INTPTR "L"
++#  define _Py_PARSE_UINTPTR "K"
+ #else
+ #  error "void* different in size from int, long and long long"
+ #endif /* SIZEOF_VOID_P */
+diff --git a/Lib/ctypes/__init__.py b/Lib/ctypes/__init__.py
+index 8261773cef9..86c668ceba0 100644
+--- a/Lib/ctypes/__init__.py
++++ b/Lib/ctypes/__init__.py
+@@ -392,9 +392,18 @@ class _FuncPtr(_CFuncPtr):
+             self._handle = handle
+ 
+     def __repr__(self):
++        # On CHERI purecap the dlopen handle is a capability-carrying capsule
++        # rather than an int (a Python int cannot preserve the capability;
++        # AP01/AP35), so the bitwise mask below would raise TypeError.  Fall
++        # back to the capsule's object id for the cosmetic handle value.  Off
++        # CHERI the handle is an int and behavior is unchanged.
++        handle = self._handle
++        try:
++            handle = handle & (_sys.maxsize*2 + 1)
++        except TypeError:
++            handle = id(self._handle) & (_sys.maxsize*2 + 1)
+         return "<%s '%s', handle %x at %#x>" % \
+-               (self.__class__.__name__, self._name,
+-                (self._handle & (_sys.maxsize*2 + 1)),
++               (self.__class__.__name__, self._name, handle,
+                 id(self) & (_sys.maxsize*2 + 1))
+ 
+     def __getattr__(self, name):
+@@ -508,6 +517,15 @@ def WinError(code=None, descr=None):
+ elif sizeof(c_ulonglong) == sizeof(c_void_p):
+     c_size_t = c_ulonglong
+     c_ssize_t = c_longlong
++elif sizeof(c_ulong) == 8:
++    # AP59: on CHERI purecap, void* is a 128-bit capability (16 bytes) while
++    # size_t is only 8 bytes, so none of the sizeof(...) == sizeof(c_void_p)
++    # branches above match and c_size_t/c_ssize_t would be left undefined
++    # (NameError on import of ctypes). size_t is pointer-ADDRESS width, not
++    # capability width: here it is 8 bytes == sizeof(c_ulong). Match that so
++    # ctypes imports and memmove/memset (which take c_size_t) work.
++    c_size_t = c_ulong
++    c_ssize_t = c_long
+ 
+ # functions
+ 
+diff --git a/Lib/multiprocessing/sharedctypes.py b/Lib/multiprocessing/sharedctypes.py
+index 6071707027b..f07d4bbfdb4 100644
+--- a/Lib/multiprocessing/sharedctypes.py
++++ b/Lib/multiprocessing/sharedctypes.py
+@@ -47,7 +47,13 @@ def RawValue(typecode_or_type, *args):
+     '''
+     type_ = typecode_to_type.get(typecode_or_type, typecode_or_type)
+     obj = _new_value(type_)
+-    ctypes.memset(ctypes.addressof(obj), 0, ctypes.sizeof(obj))
++    # AP01 (CHERI purecap): pass the ctypes object directly rather than
++    # ctypes.addressof(obj). On a capability target, addressof() yields a plain
++    # integer, and converting that integer back to the c_void_p argument of
++    # memset produces an untagged capability that faults on store (SEGV_CPERR).
++    # Passing obj keeps its real backing capability. Behaviour is identical off
++    # CHERI.
++    ctypes.memset(obj, 0, ctypes.sizeof(obj))
+     obj.__init__(*args)
+     return obj
+ 
+@@ -59,7 +65,9 @@ def RawArray(typecode_or_type, size_or_initializer):
+     if isinstance(size_or_initializer, int):
+         type_ = type_ * size_or_initializer
+         obj = _new_value(type_)
+-        ctypes.memset(ctypes.addressof(obj), 0, ctypes.sizeof(obj))
++        # AP01 (CHERI purecap): pass obj directly, not ctypes.addressof(obj) --
++        # see RawValue above. Identical behaviour off CHERI.
++        ctypes.memset(obj, 0, ctypes.sizeof(obj))
+         return obj
+     else:
+         type_ = type_ * len(size_or_initializer)
+diff --git a/Modules/Setup.local b/Modules/Setup.local
+new file mode 100644
+index 00000000000..087ccdbd214
+--- /dev/null
++++ b/Modules/Setup.local
+@@ -0,0 +1,73 @@
++# CHERI purecap: build ALL extension modules as built-in (static)
++# to avoid cross-module relocation issues with musl purecap dynamic linker.
++# Global symbol references from .so modules get untagged capabilities (CHERITAG).
++*static*
++unicodedata unicodedata.c
++_json _json.c
++_struct _struct.c
++_pickle _pickle.c
++_datetime _datetimemodule.c
++math mathmodule.c
++cmath cmathmodule.c
++array arraymodule.c
++binascii binascii.c
++_csv _csv.c
++fcntl fcntlmodule.c
++grp grpmodule.c
++_heapq _heapqmodule.c
++_random _randommodule.c
++resource resource.c
++termios termios.c
++_opcode _opcode.c
++_statistics _statisticsmodule.c
++_contextvars _contextvarsmodule.c
++_queue _queuemodule.c
++_bisect _bisectmodule.c
++_asyncio _asynciomodule.c
++_socket socketmodule.c
++select selectmodule.c
++_posixsubprocess _posixsubprocess.c
++_lsprof _lsprof.c rotatingtree.c
++_decimal _decimal/_decimal.c
++zlib zlibmodule.c
++_md5 md5module.c -I$(srcdir)/Modules/_hacl/include _hacl/Hacl_Hash_MD5.c -D_BSD_SOURCE -D_DEFAULT_SOURCE
++_sha1 sha1module.c -I$(srcdir)/Modules/_hacl/include _hacl/Hacl_Hash_SHA1.c -D_BSD_SOURCE -D_DEFAULT_SOURCE
++_sha2 sha2module.c -I$(srcdir)/Modules/_hacl/include Modules/_hacl/libHacl_Hash_SHA2.a
++_sha3 sha3module.c -I$(srcdir)/Modules/_hacl/include _hacl/Hacl_Hash_SHA3.c -D_BSD_SOURCE -D_DEFAULT_SOURCE
++_blake2 _blake2/blake2module.c _blake2/blake2b_impl.c _blake2/blake2s_impl.c
++pyexpat pyexpat.c
++_elementtree _elementtree.c
++_codecs_cn cjkcodecs/_codecs_cn.c
++_codecs_hk cjkcodecs/_codecs_hk.c
++_codecs_iso2022 cjkcodecs/_codecs_iso2022.c
++_codecs_jp cjkcodecs/_codecs_jp.c
++_codecs_kr cjkcodecs/_codecs_kr.c
++_codecs_tw cjkcodecs/_codecs_tw.c
++_multibytecodec cjkcodecs/multibytecodec.c
++mmap mmapmodule.c
++syslog syslogmodule.c
++_zoneinfo _zoneinfo.c
++_interpreters _interpretersmodule.c
++_interpchannels _interpchannelsmodule.c
++_interpqueues _interpqueuesmodule.c
++
++# CHERI purecap (AP54): these C-API test modules must be built STATIC. As shared
++# objects they issue R_MORELLO_GLOB_DAT relocations against cross-module data
++# symbols in the main interpreter (e.g. the const `Py_Version` in .rodata); musl's
++# purecap dynamic linker resolves a GLOB_DAT to a read-only-segment symbol of the
++# main executable to a capability that faults SEGV_CPERR (CHERITAG) on first load.
++# `import _testcapi` crashed in PyInit__testcapi at `ldr x0,[c0]` reading Py_Version,
++# which in turn crashed ~47 test files that import _testcapi (directly or via
++# datetimetester/test.support). Built-in modules reference these symbols directly
++# (PC-relative, no dynamic reloc), so the fault class disappears. Import-mechanics
++# test modules (_testsinglephase/_testmultiphase/_testimportmultiple) and
++# external-dep modules (_ctypes/_ssl/_hashlib/_multiprocessing/_posixshmem) are left
++# shared: the former deliberately test dynamic .so loading, the latter import cleanly.
++_testcapi _testcapimodule.c _testcapi/vectorcall.c _testcapi/heaptype.c _testcapi/abstract.c _testcapi/unicode.c _testcapi/dict.c _testcapi/set.c _testcapi/list.c _testcapi/tuple.c _testcapi/getargs.c _testcapi/datetime.c _testcapi/docstring.c _testcapi/mem.c _testcapi/watchers.c _testcapi/long.c _testcapi/float.c _testcapi/complex.c _testcapi/numbers.c _testcapi/structmember.c _testcapi/exceptions.c _testcapi/code.c _testcapi/buffer.c _testcapi/pyatomic.c _testcapi/run.c _testcapi/file.c _testcapi/codec.c _testcapi/immortal.c _testcapi/gc.c _testcapi/hash.c _testcapi/time.c _testcapi/bytes.c _testcapi/object.c _testcapi/monitoring.c
++_testinternalcapi _testinternalcapi.c _testinternalcapi/test_lock.c _testinternalcapi/pytime.c _testinternalcapi/set.c _testinternalcapi/test_critical_sections.c
++_testbuffer _testbuffer.c
++_testlimitedcapi _testlimitedcapi.c _testlimitedcapi/abstract.c _testlimitedcapi/bytearray.c _testlimitedcapi/bytes.c _testlimitedcapi/complex.c _testlimitedcapi/dict.c _testlimitedcapi/eval.c _testlimitedcapi/float.c _testlimitedcapi/heaptype_relative.c _testlimitedcapi/import.c _testlimitedcapi/list.c _testlimitedcapi/long.c _testlimitedcapi/object.c _testlimitedcapi/pyos.c _testlimitedcapi/set.c _testlimitedcapi/sys.c _testlimitedcapi/tuple.c _testlimitedcapi/unicode.c _testlimitedcapi/vectorcall_limited.c _testlimitedcapi/file.c
++_testclinic _testclinic.c
++_testclinic_limited _testclinic_limited.c
++_testexternalinspection _testexternalinspection.c
++_xxtestfuzz _xxtestfuzz/_xxtestfuzz.c _xxtestfuzz/fuzzer.c
+diff --git a/Modules/_ctypes/_ctypes.c b/Modules/_ctypes/_ctypes.c
+index 3d7cb1b1164..299b6b10ab3 100644
+--- a/Modules/_ctypes/_ctypes.c
++++ b/Modules/_ctypes/_ctypes.c
+@@ -944,19 +944,13 @@ CDataType_in_dll_impl(PyObject *type, PyTypeObject *cls, PyObject *dll,
+     obj = PyObject_GetAttrString(dll, "_handle");
+     if (!obj)
+         return NULL;
+-    if (!PyLong_Check(obj)) {
+-        PyErr_SetString(PyExc_TypeError,
+-                        "the _handle attribute of the second argument must be an integer");
++    /* AP01/AP35 (CHERI): recover the handle's real capability from the capsule
++     * py_dl_open() returns; an integer-derived handle would be untagged. */
++    if (_ctypes_dlhandle_get(obj, &handle) < 0) {
+         Py_DECREF(obj);
+         return NULL;
+     }
+-    handle = (void *)PyLong_AsVoidPtr(obj);
+     Py_DECREF(obj);
+-    if (PyErr_Occurred()) {
+-        PyErr_SetString(PyExc_ValueError,
+-                        "could not convert the _handle attribute to a pointer");
+-        return NULL;
+-    }
+ 
+ #undef USE_DLERROR
+ #ifdef MS_WIN32
+@@ -3756,21 +3750,15 @@ PyCFuncPtr_FromDll(PyTypeObject *type, PyObject *args, PyObject *kwds)
+         Py_DECREF(ftuple);
+         return NULL;
+     }
+-    if (!PyLong_Check(obj)) {
+-        PyErr_SetString(PyExc_TypeError,
+-                        "the _handle attribute of the second argument must be an integer");
++    /* AP01/AP35 (CHERI): recover the handle's real capability from the capsule
++     * py_dl_open() returns; an integer-derived handle would be untagged and
++     * dlsym() would fault with SEGV_CPERR on this null-DDC target. */
++    if (_ctypes_dlhandle_get(obj, &handle) < 0) {
+         Py_DECREF(ftuple);
+         Py_DECREF(obj);
+         return NULL;
+     }
+-    handle = (void *)PyLong_AsVoidPtr(obj);
+     Py_DECREF(obj);
+-    if (PyErr_Occurred()) {
+-        PyErr_SetString(PyExc_ValueError,
+-                        "could not convert the _handle attribute to a pointer");
+-        Py_DECREF(ftuple);
+-        return NULL;
+-    }
+ 
+ #undef USE_DLERROR
+ #ifdef MS_WIN32
+@@ -3884,6 +3872,30 @@ PyCFuncPtr_FromVtblIndex(PyTypeObject *type, PyObject *args, PyObject *kwds)
+   "(iO)|..." - (function ordinal, dll object (with an integer handle)), paramflags
+   "is|..." - vtable index, method name, creates callable calling COM vtbl
+ */
++
++/* AP01 (CHERI purecap): A function address exposed to Python as a plain
++ * integer cannot round-trip back into a *callable* pointer: a 128-bit
++ * capability (tag + bounds + execute permission) cannot be reconstructed
++ * from a 64-bit address on a strict-purecap target (the DDC is null, so
++ * (void *)(uintptr_t)addr is untagged and faults with SEGV_CPERR when
++ * called).  The built-in helpers memmove/memset/cast/string_at/wstring_at
++ * are published by the module below and wrapped by Lib/ctypes/__init__.py
++ * via CFUNCTYPE(...)(addr); to keep their real code capability intact we
++ * publish them as PyCapsules carrying the actual void* instead of an
++ * integer, and accept that capsule here.  Off CHERI nothing changes:
++ * _ctypes_funcaddr() returns a PyLong and this branch is never taken. */
++#define _CTYPES_FUNCADDR_CAPSULE "_ctypes._funcaddr"
++
++static PyObject *
++_ctypes_funcaddr(void *addr)
++{
++#if defined(__CHERI_PURE_CAPABILITY__)
++    return PyCapsule_New(addr, _CTYPES_FUNCADDR_CAPSULE, NULL);
++#else
++    return PyLong_FromVoidPtr(addr);
++#endif
++}
++
+ static PyObject *
+ PyCFuncPtr_new(PyTypeObject *type, PyObject *args, PyObject *kwds)
+ {
+@@ -3902,6 +3914,24 @@ PyCFuncPtr_new(PyTypeObject *type, PyObject *args, PyObject *kwds)
+         return PyCFuncPtr_FromVtblIndex(type, args, kwds);
+ #endif
+ 
++    if (1 == PyTuple_GET_SIZE(args)
++        && PyCapsule_IsValid(PyTuple_GET_ITEM(args, 0),
++                             _CTYPES_FUNCADDR_CAPSULE)) {
++        /* AP01 (CHERI): a capability-preserving function address published by
++         * this module (memmove/memset/cast/string_at/wstring_at).  Use the real
++         * void* capability directly instead of rebuilding it from an integer. */
++        CDataObject *ob;
++        void *ptr = PyCapsule_GetPointer(PyTuple_GET_ITEM(args, 0),
++                                         _CTYPES_FUNCADDR_CAPSULE);
++        if (ptr == NULL && PyErr_Occurred())
++            return NULL;
++        ob = (CDataObject *)GenericPyCData_new(type, args, kwds);
++        if (ob == NULL)
++            return NULL;
++        *(void **)ob->b_ptr = ptr;
++        return (PyObject *)ob;
++    }
++
+     if (1 == PyTuple_GET_SIZE(args)
+         && (PyLong_Check(PyTuple_GET_ITEM(args, 0)))) {
+         CDataObject *ob;
+@@ -5710,7 +5740,15 @@ cast(void *ptr, PyObject *src, PyObject *ctype)
+         }
+     }
+     /* Should we assert that result is a pointer type? */
++#if defined(__CHERI_PURE_CAPABILITY__)
++    /* AP49: store a live pointer into the ctypes object buffer; b_ptr for a
++     * freshly-created pointer object points at the 16-aligned inline b_value
++     * union, so the capability is correctly aligned and its tag is preserved.
++     * Tell the compiler so it emits a tag-preserving store. */
++    memcpy(__builtin_assume_aligned(result->b_ptr, sizeof(void *)), &ptr, sizeof(void *));
++#else
+     memcpy(result->b_ptr, &ptr, sizeof(void *));
++#endif
+     return (PyObject *)result;
+ 
+   failed:
+@@ -5854,11 +5892,15 @@ _ctypes_add_objects(PyObject *mod)
+     MOD_ADD("FUNCFLAG_PYTHONAPI", PyLong_FromLong(FUNCFLAG_PYTHONAPI));
+     MOD_ADD("__version__", PyUnicode_FromString("1.1.0"));
+ 
+-    MOD_ADD("_memmove_addr", PyLong_FromVoidPtr(memmove));
+-    MOD_ADD("_memset_addr", PyLong_FromVoidPtr(memset));
+-    MOD_ADD("_string_at_addr", PyLong_FromVoidPtr(string_at));
+-    MOD_ADD("_cast_addr", PyLong_FromVoidPtr(cast));
+-    MOD_ADD("_wstring_at_addr", PyLong_FromVoidPtr(wstring_at));
++    /* AP01 (CHERI): publish these as capability-preserving addresses so
++     * CFUNCTYPE(...)(addr) in Lib/ctypes/__init__.py keeps the real callable
++     * code capability (see _ctypes_funcaddr / PyCFuncPtr_new).  Off CHERI these
++     * are plain integers exactly as before. */
++    MOD_ADD("_memmove_addr", _ctypes_funcaddr(memmove));
++    MOD_ADD("_memset_addr", _ctypes_funcaddr(memset));
++    MOD_ADD("_string_at_addr", _ctypes_funcaddr(string_at));
++    MOD_ADD("_cast_addr", _ctypes_funcaddr(cast));
++    MOD_ADD("_wstring_at_addr", _ctypes_funcaddr(wstring_at));
+ 
+ /* If RTLD_LOCAL is not defined (Windows!), set it to zero. */
+ #if !HAVE_DECL_RTLD_LOCAL
+diff --git a/Modules/_ctypes/callproc.c b/Modules/_ctypes/callproc.c
+index f9864ebb735..b3a6b6034e3 100644
+--- a/Modules/_ctypes/callproc.c
++++ b/Modules/_ctypes/callproc.c
+@@ -1351,6 +1351,49 @@ _parse_voidp(PyObject *obj, void **address)
+     return 1;
+ }
+ 
++/* AP01/AP35 (CHERI): wrap / unwrap a dlopen handle so its capability survives.
++ * See the comment on _CTYPES_DLHANDLE_CAPSULE in ctypes.h. */
++PyObject *
++_ctypes_dlhandle_new(void *handle)
++{
++#if defined(__CHERI_PURE_CAPABILITY__)
++    return PyCapsule_New(handle, _CTYPES_DLHANDLE_CAPSULE, NULL);
++#else
++    return PyLong_FromVoidPtr(handle);
++#endif
++}
++
++int
++_ctypes_dlhandle_get(PyObject *obj, void **address)
++{
++#if defined(__CHERI_PURE_CAPABILITY__)
++    if (PyCapsule_IsValid(obj, _CTYPES_DLHANDLE_CAPSULE)) {
++        /* Recover the real capability (tag + bounds + perms) directly. */
++        void *h = PyCapsule_GetPointer(obj, _CTYPES_DLHANDLE_CAPSULE);
++        if (h == NULL && PyErr_Occurred()) {
++            return -1;
++        }
++        *address = h;
++        return 0;
++    }
++#endif
++    /* Off CHERI, or a user-supplied integer handle (handle=<int>): legacy
++     * integer path.  On CHERI an arbitrary integer cannot carry provenance,
++     * but a real library handle always arrives as the capsule above. */
++    if (!PyLong_Check(obj)) {
++        PyErr_SetString(PyExc_TypeError,
++                        "the _handle attribute of the second argument must be an integer");
++        return -1;
++    }
++    *address = (void *)PyLong_AsVoidPtr(obj);
++    if (*address == NULL && PyErr_Occurred()) {
++        PyErr_SetString(PyExc_ValueError,
++                        "could not convert the _handle attribute to a pointer");
++        return -1;
++    }
++    return 0;
++}
++
+ #ifdef MS_WIN32
+ 
+ PyDoc_STRVAR(format_error_doc,
+@@ -1586,14 +1629,19 @@ static PyObject *py_dl_open(PyObject *self, PyObject *args)
+         PyErr_SetString(PyExc_OSError, "dlopen() error");
+         return NULL;
+     }
+-    return PyLong_FromVoidPtr(handle);
++    /* AP01/AP35: carry the real capability so dlsym()/dlclose() on a strict
++     * purecap target do not fault on an untagged integer-derived handle. */
++    return _ctypes_dlhandle_new(handle);
+ }
+ 
+ static PyObject *py_dl_close(PyObject *self, PyObject *args)
+ {
+     void *handle;
++    PyObject *hobj;
+ 
+-    if (!PyArg_ParseTuple(args, "O&:dlclose", &_parse_voidp, &handle))
++    if (!PyArg_ParseTuple(args, "O:dlclose", &hobj))
++        return NULL;
++    if (_ctypes_dlhandle_get(hobj, &handle) < 0)
+         return NULL;
+     if (dlclose(handle)) {
+         const char *errmsg = dlerror();
+diff --git a/Modules/_ctypes/cfield.c b/Modules/_ctypes/cfield.c
+index 7472a4c3686..76e3df663c1 100644
+--- a/Modules/_ctypes/cfield.c
++++ b/Modules/_ctypes/cfield.c
+@@ -1283,7 +1283,12 @@ z_set(void *ptr, PyObject *value, Py_ssize_t size)
+         *(const char **)ptr = PyBytes_AsString(value);
+         return Py_NewRef(value);
+     } else if (PyLong_Check(value)) {
+-#if SIZEOF_VOID_P == SIZEOF_LONG_LONG
++#if defined(__CHERI_PURE_CAPABILITY__)
++        /* AP01: user-supplied integer address -> pointer; route through
++         * uintptr_t so the conversion is capability-derived, not provenance-free
++         * (mirrors the P_set/PyLong_AsVoidPtr purecap handling). */
++        *(char **)ptr = (char *)(uintptr_t)PyLong_AsUnsignedLongLongMask(value);
++#elif SIZEOF_VOID_P == SIZEOF_LONG_LONG
+         *(char **)ptr = (char *)PyLong_AsUnsignedLongLongMask(value);
+ #else
+         *(char **)ptr = (char *)PyLong_AsUnsignedLongMask(value);
+@@ -1320,7 +1325,11 @@ Z_set(void *ptr, PyObject *value, Py_ssize_t size)
+         return Py_NewRef(value);
+     }
+     if (PyLong_Check(value)) {
+-#if SIZEOF_VOID_P == SIZEOF_LONG_LONG
++#if defined(__CHERI_PURE_CAPABILITY__)
++        /* AP01: user-supplied integer address -> pointer; route through
++         * uintptr_t so the conversion is capability-derived, not provenance-free. */
++        *(wchar_t **)ptr = (wchar_t *)(uintptr_t)PyLong_AsUnsignedLongLongMask(value);
++#elif SIZEOF_VOID_P == SIZEOF_LONG_LONG
+         *(wchar_t **)ptr = (wchar_t *)PyLong_AsUnsignedLongLongMask(value);
+ #else
+         *(wchar_t **)ptr = (wchar_t *)PyLong_AsUnsignedLongMask(value);
+@@ -1437,7 +1446,17 @@ P_set(void *ptr, PyObject *value, Py_ssize_t size)
+         return NULL;
+     }
+ 
+-#if SIZEOF_VOID_P <= SIZEOF_LONG
++#if defined(__CHERI_PURE_CAPABILITY__)
++    /* AP35: On CHERI purecap, void* is a 128-bit capability but long long is only
++     * 8 bytes, so the generic `SIZEOF_LONG_LONG < SIZEOF_VOID_P` guard below would
++     * fire. ctypes sets a pointer field from an integer address; take the 64-bit
++     * address and form a (provenance-free, DDC-bounded) pointer via uintptr_t,
++     * matching PyLong_AsVoidPtr in Objects/longobject.c. The result is NOT the
++     * original capability — dereferencing an arbitrary user-supplied address is an
++     * application concern, exactly as on non-CHERI targets. Mask semantics (no
++     * overflow error, truncate) are preserved. */
++    v = (void *)(uintptr_t)PyLong_AsUnsignedLongLongMask(value);
++#elif SIZEOF_VOID_P <= SIZEOF_LONG
+     v = (void *)PyLong_AsUnsignedLongMask(value);
+ #else
+ #if SIZEOF_LONG_LONG < SIZEOF_VOID_P
+diff --git a/Modules/_ctypes/ctypes.h b/Modules/_ctypes/ctypes.h
+index d46675ae996..2acc99cc804 100644
+--- a/Modules/_ctypes/ctypes.h
++++ b/Modules/_ctypes/ctypes.h
+@@ -435,6 +435,21 @@ extern int _ctypes_simple_instance(ctypes_state *st, PyObject *obj);
+ 
+ PyObject *_ctypes_get_errobj(ctypes_state *st, int **pspace);
+ 
++/* AP01/AP35 (CHERI purecap): a dlopen() handle is a live capability (tag +
++ * bounds + permissions).  On a strict-purecap target the DDC is null, so a
++ * handle stored as a Python int and rebuilt with (void*)(uintptr_t)addr is
++ * UNTAGGED and faults with SEGV_CPERR inside dlsym()/dlclose().  Carry the
++ * handle in a PyCapsule that preserves the real capability instead of a bare
++ * integer.  Off CHERI both helpers behave exactly as before (PyLong).  The
++ * capsule is produced by _ctypes_dlhandle_new() (py_dl_open) and recovered by
++ * _ctypes_dlhandle_get() wherever a `_handle` attribute is turned back into a
++ * usable pointer (dlsym / in_dll / dlclose). */
++#if defined(__CHERI_PURE_CAPABILITY__)
++#define _CTYPES_DLHANDLE_CAPSULE "_ctypes._dlhandle"
++#endif
++extern PyObject *_ctypes_dlhandle_new(void *handle);
++extern int _ctypes_dlhandle_get(PyObject *obj, void **address);
++
+ #ifdef USING_MALLOC_CLOSURE_DOT_C
+ void Py_ffi_closure_free(void *p);
+ void *Py_ffi_closure_alloc(size_t size, void** codeloc);
+diff --git a/Modules/_elementtree.c b/Modules/_elementtree.c
+index 3dd60c2eace..a5cce34660d 100644
+--- a/Modules/_elementtree.c
++++ b/Modules/_elementtree.c
+@@ -54,7 +54,11 @@
+    JOIN_OBJ.  see comments in the ElementObject definition for more
+    info. */
+ #define JOIN_GET(p) ((uintptr_t) (p) & 1)
+-#define JOIN_SET(p, flag) ((void*) ((uintptr_t) (JOIN_OBJ(p)) | (flag)))
++/* AP50: OR the flag (0/1) into the low bit of the object pointer's address.
++ * Under purecap the pointer side (JOIN_OBJ(p)) is the capability that supplies
++ * provenance; cast the flag operand to a plain uint64_t so this is a
++ * capability|integer op (unambiguous) rather than capability|capability. */
++#define JOIN_SET(p, flag) ((void*) ((uintptr_t) (JOIN_OBJ(p)) | (uint64_t)(flag)))
+ #define JOIN_OBJ(p) ((PyObject*) ((uintptr_t) (p) & ~(uintptr_t)1))
+ 
+ /* Py_SETREF for a PyObject* that uses a join flag. */
+diff --git a/Modules/_multiprocessing/multiprocessing.h b/Modules/_multiprocessing/multiprocessing.h
+index 099004b4378..534e1288811 100644
+--- a/Modules/_multiprocessing/multiprocessing.h
++++ b/Modules/_multiprocessing/multiprocessing.h
+@@ -66,6 +66,14 @@
+ #elif SIZEOF_VOID_P == SIZEOF_LONG_LONG
+ #  define F_POINTER "K"
+ #  define T_POINTER T_ULONGLONG
++#elif defined(__CHERI_PURE_CAPABILITY__) && SIZEOF_VOID_P == 16
++   /* CHERI purecap: void* is a 128-bit capability; use the unsigned long long
++    * codes (closest integer size to the 64-bit address component), mirroring
++    * the _Py_PARSE_UINTPTR fix in Include/longobject.h. SEM_HANDLE is only ever
++    * an int fd on POSIX (F_SEM_HANDLE/T_SEM_HANDLE resolve to F_HANDLE/T_HANDLE
++    * = "i"/T_INT there); these codes are used on Windows HANDLE only. */
++#  define F_POINTER "K"
++#  define T_POINTER T_ULONGLONG
+ #else
+ #  error "can't find format code for unsigned integer of same size as void*"
+ #endif
+diff --git a/Modules/_sre/sre_lib.h b/Modules/_sre/sre_lib.h
+index af4bfc56083..3081bd0aaec 100644
+--- a/Modules/_sre/sre_lib.h
++++ b/Modules/_sre/sre_lib.h
+@@ -397,6 +397,16 @@ SRE(count)(SRE_STATE* state, const SRE_CODE* pattern, Py_ssize_t maxcount)
+ #define RETURN_ON_FAILURE(i) \
+     do { RETURN_ON_ERROR(i); if (i == 0) RETURN_FAILURE; } while (0)
+ 
++#if defined(__CHERI_PURE_CAPABILITY__)
++/* AP49: state->data_stack is PyMem_Realloc'd (16-aligned) and every pushed
++ * object is a multiple of 16 bytes, so data_stack+data_stack_base is in fact
++ * 16-aligned.  Tell the compiler so the capability push/pop below use a
++ * tag-preserving copy instead of emitting a -Wcheri-inefficient hint. */
++#define SRE_STACK_ALIGNED(p) __builtin_assume_aligned((p), 16)
++#else
++#define SRE_STACK_ALIGNED(p) (p)
++#endif
++
+ #define DATA_STACK_ALLOC(state, type, ptr) \
+ do { \
+     alloc_pos = state->data_stack_base; \
+@@ -428,7 +438,7 @@ do { \
+         if (ctx_pos != -1) \
+             DATA_STACK_LOOKUP_AT(state, SRE(match_context), ctx, ctx_pos); \
+     } \
+-    memcpy(state->data_stack+state->data_stack_base, data, size); \
++    memcpy(SRE_STACK_ALIGNED(state->data_stack+state->data_stack_base), data, size); \
+     state->data_stack_base += size; \
+ } while (0)
+ 
+@@ -439,7 +449,7 @@ do { \
+ do { \
+     TRACE(("copy data to %p from %zd (%zd)\n", \
+            data, state->data_stack_base-size, size)); \
+-    memcpy((void*) data, state->data_stack+state->data_stack_base-size, size); \
++    memcpy((void*) data, SRE_STACK_ALIGNED(state->data_stack+state->data_stack_base-size), size); \
+     if (discard) \
+         state->data_stack_base -= size; \
+ } while (0)
+diff --git a/Modules/_struct.c b/Modules/_struct.c
+index 30b8bd9600b..2a97a274179 100644
+--- a/Modules/_struct.c
++++ b/Modules/_struct.c
+@@ -521,7 +521,16 @@ static PyObject *
+ nu_void_p(_structmodulestate *state, const char *p, const formatdef *f)
+ {
+     void *x;
++#if defined(__CHERI_PURE_CAPABILITY__)
++    /* AP49: struct 'P' is serialisation to/from bytes; a capability cannot
++     * round-trip through a byte buffer, and the value is exposed as an integer
++     * address (PyLong_FromVoidPtr).  Read the address bits only. */
++    uint64_t addr;
++    memcpy(&addr, p, sizeof(addr));
++    x = (void *)(uintptr_t)addr;
++#else
+     memcpy((char *)&x, p, sizeof x);
++#endif
+     return PyLong_FromVoidPtr(x);
+ }
+ 
+@@ -803,7 +812,18 @@ np_void_p(_structmodulestate *state, char *p, PyObject *v, const formatdef *f)
+     Py_DECREF(v);
+     if (x == NULL && PyErr_Occurred())
+         return -1;
++#if defined(__CHERI_PURE_CAPABILITY__)
++    /* AP49: struct 'P' serialises a pointer to bytes (tag cannot survive); x
++     * came from an integer address.  Zero the slot, then store the address
++     * bits only, avoiding an underaligned capability store. */
++    {
++        uint64_t addr = (uint64_t)(uintptr_t)x;
++        memset(p, 0, sizeof x);
++        memcpy(p, &addr, sizeof(addr));
++    }
++#else
+     memcpy(p, (char *)&x, sizeof x);
++#endif
+     return 0;
+ }
+ 
+diff --git a/Modules/_testexternalinspection.c b/Modules/_testexternalinspection.c
+index 2a665affb5e..9d3b38887a6 100644
+--- a/Modules/_testexternalinspection.c
++++ b/Modules/_testexternalinspection.c
+@@ -261,12 +261,14 @@ find_python_map_start_address(pid_t pid, char* result_filename)
+         // Check if the filename starts with "python" or "libpython"
+         if (!match_found && strncmp(filename, "python", 6) == 0) {
+             match_found = 1;
+-            result_address = (void*)start_address;
++            /* AP01: /proc maps address of a (possibly remote) process; route
++             * through uintptr_t so the int->pointer cast is not provenance-free. */
++            result_address = (void*)(uintptr_t)start_address;
+             strcpy(result_filename, map_filename);
+         }
+         if (strncmp(filename, "libpython", 9) == 0) {
+             match_found = 1;
+-            result_address = (void*)start_address;
++            result_address = (void*)(uintptr_t)start_address;
+             strcpy(result_filename, map_filename);
+             break;
+         }
+diff --git a/Modules/expat/xmltok.c b/Modules/expat/xmltok.c
+index 29a66d72cee..8f42759c8af 100644
+--- a/Modules/expat/xmltok.c
++++ b/Modules/expat/xmltok.c
+@@ -1402,7 +1402,10 @@ XmlInitUnknownEncoding(void *mem, int *table, CONVERTER convert,
+                        void *userData) {
+   int i;
+   struct unknown_encoding *e = (struct unknown_encoding *)mem;
+-  memcpy(mem, &latin1_encoding, sizeof(struct normal_encoding));
++  /* AP49: latin1_encoding (a struct normal_encoding) carries function pointers;
++   * copy into the typed, properly-aligned &e->normal member rather than the
++   * alignment-1 void* mem, so the capability members are not underaligned. */
++  memcpy(&e->normal, &latin1_encoding, sizeof(struct normal_encoding));
+   for (i = 0; i < 128; i++)
+     if (latin1_encoding.type[i] != BT_OTHER
+         && latin1_encoding.type[i] != BT_NONXML && table[i] != i)
+diff --git a/Modules/signalmodule.c b/Modules/signalmodule.c
+index 0e53a36bca5..bf12968f7f2 100644
+--- a/Modules/signalmodule.c
++++ b/Modules/signalmodule.c
+@@ -12,6 +12,7 @@
+ #include "pycore_moduleobject.h"  // _PyModule_GetState()
+ #include "pycore_pyerrors.h"      // _PyErr_SetString()
+ #include "pycore_pystate.h"       // _PyThreadState_GET()
++#include "pycore_pythread.h"      // _Py_pthread_ident_to_handle()
+ #include "pycore_signal.h"        // _Py_RestoreSignals()
+ #include "pycore_time.h"          // _PyTime_FromSecondsObject()
+ 
+@@ -1282,7 +1283,26 @@ signal_pthread_kill_impl(PyObject *module, unsigned long thread_id,
+         return NULL;
+     }
+ 
+-    err = pthread_kill((pthread_t)thread_id, signalnum);
++    /* AP01/AP15 (CHERI): pthread_t is a capability.  The thread id arrives as a
++     * bare integer (the pthread_t address), from which a usable capability
++     * cannot be rebuilt on a null-DDC target -- (pthread_t)(uintptr_t)id is
++     * untagged and pthread_kill() would fault with SEGV_CPERR.  Recover the
++     * live pthread_t from the thread layer's companion map keyed by ident. */
++#if defined(__CHERI_PURE_CAPABILITY__)
++    pthread_t target;
++    void *handle;
++    if (_Py_pthread_ident_to_handle((PyThread_ident_t)thread_id, &handle)) {
++        target = (pthread_t)handle;
++    }
++    else {
++        /* Unknown thread (never seen by the thread layer): best effort.  A
++         * valid target always registers itself via get_ident()/thread start. */
++        target = (pthread_t)(uintptr_t)thread_id;
++    }
++    err = pthread_kill(target, signalnum);
++#else
++    err = pthread_kill((pthread_t)(uintptr_t)thread_id, signalnum);
++#endif
+     if (err != 0) {
+         errno = err;
+         PyErr_SetFromErrno(PyExc_OSError);
+diff --git a/Modules/timemodule.c b/Modules/timemodule.c
+index 49626d32fd3..1750e2e3433 100644
+--- a/Modules/timemodule.c
++++ b/Modules/timemodule.c
+@@ -6,6 +6,9 @@
+ #include "pycore_namespace.h"     // _PyNamespace_New()
+ #include "pycore_runtime.h"       // _Py_ID()
+ #include "pycore_time.h"          // _PyTimeFraction
++#if defined(__CHERI_PURE_CAPABILITY__)
++#  include "pycore_pythread.h"    // _Py_pthread_ident_to_handle()
++#endif
+ 
+ #include <time.h>                 // clock()
+ #ifdef HAVE_SYS_TIMES_H
+@@ -372,7 +375,24 @@ time_pthread_getcpuclockid(PyObject *self, PyObject *args)
+     if (!PyArg_ParseTuple(args, "k:pthread_getcpuclockid", &thread_id)) {
+         return NULL;
+     }
+-    err = pthread_getcpuclockid((pthread_t)thread_id, &clk_id);
++    /* AP01/AP15 (CHERI): pthread_t is a capability.  The thread id arrives as a
++     * bare integer (the pthread_t address); on a null-DDC target
++     * (pthread_t)(uintptr_t)id is UNTAGGED and pthread_getcpuclockid() would
++     * dereference it and fault with SEGV_CPERR.  Recover the live pthread_t
++     * capability from the thread layer's companion map keyed by ident. */
++#if defined(__CHERI_PURE_CAPABILITY__)
++    pthread_t target;
++    void *handle;
++    if (_Py_pthread_ident_to_handle((PyThread_ident_t)thread_id, &handle)) {
++        target = (pthread_t)handle;
++    }
++    else {
++        target = (pthread_t)(uintptr_t)thread_id;
++    }
++    err = pthread_getcpuclockid(target, &clk_id);
++#else
++    err = pthread_getcpuclockid((pthread_t)(uintptr_t)thread_id, &clk_id);
++#endif
+     if (err) {
+         errno = err;
+         PyErr_SetFromErrno(PyExc_OSError);
+diff --git a/Objects/call.c b/Objects/call.c
+index b1610dababd..b83e1864a84 100644
+--- a/Objects/call.c
++++ b/Objects/call.c
+@@ -307,7 +307,15 @@ PyVectorcall_Call(PyObject *callable, PyObject *tuple, PyObject *kwargs)
+     assert(PyCallable_Check(callable));
+ 
+     vectorcallfunc func;
+-    memcpy(&func, (char *) callable + offset, sizeof(func));
++    {
++        char *src = (char *) callable + offset;
++#if defined(__CHERI_PURE_CAPABILITY__)
++        /* The vectorcall slot is a properly-aligned function pointer field
++         * within the object struct.  Hint alignment for tag-preserving load. */
++        src = __builtin_assume_aligned(src, _Alignof(vectorcallfunc));
++#endif
++        memcpy(&func, src, sizeof(func));
++    }
+     if (func == NULL) {
+         _PyErr_Format(tstate, PyExc_TypeError,
+                       "'%.200s' object does not support vectorcall",
+diff --git a/Objects/dictobject.c b/Objects/dictobject.c
+index 680d6beb760..e6ca0a06d57 100644
+--- a/Objects/dictobject.c
++++ b/Objects/dictobject.c
+@@ -822,6 +822,9 @@ new_keys_object(PyInterpreterState *interp, uint8_t log2_size, bool unicode)
+     {
+         dk = PyMem_Malloc(sizeof(PyDictKeysObject)
+                           + ((size_t)1 << log2_bytes)
++#ifdef __CHERI_PURE_CAPABILITY__
++                          + (_Alignof(void*) - 1)  /* AP37: alignment padding for dict entries */
++#endif
+                           + entry_size * usable);
+         if (dk == NULL) {
+             PyErr_NoMemory();
+@@ -4578,6 +4581,9 @@ _PyDict_KeysSize(PyDictKeysObject *keys)
+                  ? sizeof(PyDictKeyEntry) : sizeof(PyDictUnicodeEntry));
+     size_t size = sizeof(PyDictKeysObject);
+     size += (size_t)1 << keys->dk_log2_index_bytes;
++#ifdef __CHERI_PURE_CAPABILITY__
++    size = (size + (_Alignof(void*) - 1)) & ~(_Alignof(void*) - 1);  /* AP37 */
++#endif
+     size += USABLE_FRACTION((size_t)DK_SIZE(keys)) * es;
+     return size;
+ }
+diff --git a/Objects/longobject.c b/Objects/longobject.c
+index 03d618aeedc..caba68d0fd8 100644
+--- a/Objects/longobject.c
++++ b/Objects/longobject.c
+@@ -1336,7 +1336,14 @@ PyLong_FromUnsignedNativeBytes(const void* buffer, size_t n, int flags)
+ PyObject *
+ PyLong_FromVoidPtr(void *p)
+ {
+-#if SIZEOF_VOID_P <= SIZEOF_LONG
++#if defined(__CHERI_PURE_CAPABILITY__)
++    /* AP35: On CHERI purecap, sizeof(void*) == 16 > sizeof(long long).
++     * Convert the 64-bit address component to a Python int.
++     * Capability metadata (tag, bounds, perms) is lost — callers who
++     * need a capability round-trip should use PyCapsule instead. */
++    return PyLong_FromUnsignedLongLong(
++        (unsigned long long)__builtin_cheri_address_get(p));
++#elif SIZEOF_VOID_P <= SIZEOF_LONG
+     return PyLong_FromUnsignedLong((unsigned long)(uintptr_t)p);
+ #else
+ 
+@@ -1353,7 +1360,23 @@ PyLong_FromVoidPtr(void *p)
+ void *
+ PyLong_AsVoidPtr(PyObject *vv)
+ {
+-#if SIZEOF_VOID_P <= SIZEOF_LONG
++#if defined(__CHERI_PURE_CAPABILITY__)
++    /* AP35: On CHERI purecap, reconstruct a DDC-derived pointer from
++     * the integer address.  The resulting pointer has default (DDC)
++     * bounds/permissions — it is NOT the original capability. */
++    unsigned long long x;
++
++    if (PyLong_Check(vv) && _PyLong_IsNegative((PyLongObject *)vv)) {
++        x = (unsigned long long)PyLong_AsLongLong(vv);
++    }
++    else {
++        x = PyLong_AsUnsignedLongLong(vv);
++    }
++
++    if (x == (unsigned long long)-1 && PyErr_Occurred())
++        return NULL;
++    return (void *)(uintptr_t)x;
++#elif SIZEOF_VOID_P <= SIZEOF_LONG
+     long x;
+ 
+     if (PyLong_Check(vv) && _PyLong_IsNegative((PyLongObject *)vv)) {
+@@ -1380,7 +1403,12 @@ PyLong_AsVoidPtr(PyObject *vv)
+ 
+     if (x == -1 && PyErr_Occurred())
+         return NULL;
+-    return (void *)x;
++    /* AP01: route the integer address through uintptr_t so the
++     * integer->pointer conversion is capability-derived (DDC) rather than
++     * provenance-free.  Under purecap the function returns earlier in the
++     * __CHERI_PURE_CAPABILITY__ arm; this tail is the non-CHERI path (and dead
++     * code on purecap), but the cast keeps it warning-clean either way. */
++    return (void *)(uintptr_t)x;
+ }
+ 
+ /* Initial long long support by Chris Herborth (chrish@qnx.com), later
+diff --git a/Objects/memoryobject.c b/Objects/memoryobject.c
+index b1a58d6b40e..7feff481f5f 100644
+--- a/Objects/memoryobject.c
++++ b/Objects/memoryobject.c
+@@ -1812,7 +1812,18 @@ unpack_single(PyMemoryViewObject *self, const char *ptr, const char *fmt)
+     case 'c': goto convert_bytes;
+ 
+     /* pointer */
++#if defined(__CHERI_PURE_CAPABILITY__)
++    /* AP49: memoryview 'P' items round-trip through Python ints (addresses);
++     * read only the address bits to avoid an underaligned capability load. */
++    case 'P': {
++        uint64_t _addr;
++        memcpy(&_addr, ptr, sizeof(_addr));
++        p = (void *)(uintptr_t)_addr;
++        goto convert_pointer;
++    }
++#else
+     case 'P': UNPACK_SINGLE(p, ptr, void *); goto convert_pointer;
++#endif
+ 
+     /* default */
+     default: goto err_format;
+@@ -1991,7 +2002,17 @@ pack_single(PyMemoryViewObject *self, char *ptr, PyObject *item, const char *fmt
+         if (p == NULL && PyErr_Occurred())
+             goto err_occurred;
+         CHECK_RELEASED_INT_AGAIN(self);
++#if defined(__CHERI_PURE_CAPABILITY__)
++        /* AP49: p came from PyLong_AsVoidPtr (an integer address); store the
++         * address bits only, zeroing the item slot first so it is fully defined. */
++        {
++            uint64_t _addr = (uint64_t)(uintptr_t)p;
++            memset(ptr, 0, sizeof(void *));
++            memcpy(ptr, &_addr, sizeof(_addr));
++        }
++#else
+         PACK_SINGLE(ptr, p, void *);
++#endif
+         break;
+ 
+     /* default */
+@@ -2864,7 +2885,18 @@ unpack_cmp(const char *p, const char *q, char fmt,
+     case 'c': return *p == *q;
+ 
+     /* pointer */
++#if defined(__CHERI_PURE_CAPABILITY__)
++    /* AP49: compare memoryview 'P' items by address (the value semantics
++     * exposed via PyLong_FromVoidPtr); avoids an underaligned capability load. */
++    case 'P': {
++        uint64_t _x, _y;
++        memcpy(&_x, p, sizeof(_x));
++        memcpy(&_y, q, sizeof(_y));
++        return _x == _y;
++    }
++#else
+     case 'P': CMP_SINGLE(p, q, void *); return equal;
++#endif
+ 
+     /* use the struct module */
+     case '_':
+diff --git a/Objects/typeobject.c b/Objects/typeobject.c
+index 6e8064540e5..db4d327b868 100644
+--- a/Objects/typeobject.c
++++ b/Objects/typeobject.c
+@@ -139,7 +139,10 @@ managed_static_type_index_set(PyTypeObject *self, size_t index)
+ {
+     assert(index < _Py_MAX_MANAGED_STATIC_BUILTIN_TYPES);
+     /* We store a 1-based index so 0 can mean "not initialized". */
+-    self->tp_subclasses = (PyObject *)(index + 1);
++    /* AP01: this stores a small integer index in the pointer slot (never
++     * dereferenced; read back as an integer in managed_static_type_index_get).
++     * Route through uintptr_t so the int->pointer cast is not provenance-free. */
++    self->tp_subclasses = (PyObject *)(uintptr_t)(index + 1);
+ }
+ 
+ static inline void
+diff --git a/Python/asm_trampoline.S b/Python/asm_trampoline.S
+index 0a3265dfeee..ab994ddd2d7 100644
+--- a/Python/asm_trampoline.S
++++ b/Python/asm_trampoline.S
+@@ -15,6 +15,16 @@ _Py_trampoline_func_start:
+     ret
+ #endif // __x86_64__
+ #if defined(__aarch64__) && defined(__AARCH64EL__) && !defined(__ILP32__)
++#if defined(__CHERI_PURE_CAPABILITY__)
++    // ARM64 Morello purecap: save/restore capability registers
++    str     c30, [csp, #-32]!
++    str     c29, [csp, #16]
++    mov     c29, csp
++    blr     c3
++    ldr     c29, [csp, #16]
++    ldr     c30, [csp], #32
++    ret     c30
++#else
+     // ARM64 little endian, 64bit ABI
+     // generate with aarch64-linux-gnu-gcc 12.1
+     stp     x29, x30, [sp, -16]!
+@@ -23,6 +33,7 @@ _Py_trampoline_func_start:
+     ldp     x29, x30, [sp], 16
+     ret
+ #endif
++#endif
+ #ifdef __riscv
+     addi    sp,sp,-16
+     sd      ra,8(sp)
+diff --git a/Python/ceval_gil.c b/Python/ceval_gil.c
+index 0b45caba0d4..e22dfcd8fe5 100644
+--- a/Python/ceval_gil.c
++++ b/Python/ceval_gil.c
+@@ -60,16 +60,20 @@
+ static inline void
+ copy_eval_breaker_bits(uintptr_t *from, uintptr_t *to, uintptr_t mask)
+ {
+-    uintptr_t from_bits = _Py_atomic_load_uintptr_relaxed(from) & mask;
++    /* AP50: eval_breaker is used purely as a packed bitfield (flags +
++     * instrumentation version), never dereferenced.  Under purecap uintptr_t is
++     * a capability; binary ops between two capability operands are provenance-
++     * ambiguous, so operate on the 64-bit address component via uint64_t. */
++    uintptr_t from_bits = (uintptr_t)((uint64_t)_Py_atomic_load_uintptr_relaxed(from) & (uint64_t)mask);
+     uintptr_t old_value = _Py_atomic_load_uintptr_relaxed(to);
+-    uintptr_t to_bits = old_value & mask;
++    uintptr_t to_bits = (uintptr_t)((uint64_t)old_value & (uint64_t)mask);
+     if (from_bits == to_bits) {
+         return;
+     }
+ 
+     uintptr_t new_value;
+     do {
+-        new_value = (old_value & ~mask) | from_bits;
++        new_value = (uintptr_t)(((uint64_t)old_value & ~(uint64_t)mask) | (uint64_t)from_bits);
+     } while (!_Py_atomic_compare_exchange_uintptr(to, &old_value, new_value));
+ }
+ 
+diff --git a/Python/crossinterp_data_lookup.h b/Python/crossinterp_data_lookup.h
+index 863919ad42f..e1c4b234202 100644
+--- a/Python/crossinterp_data_lookup.h
++++ b/Python/crossinterp_data_lookup.h
+@@ -385,7 +385,10 @@ _long_shared(PyThreadState *tstate, PyObject *obj,
+         }
+         return -1;
+     }
+-    _PyCrossInterpreterData_Init(data, tstate->interp, (void *)value, NULL,
++    /* AP01: the integer value is stored by value in the data pointer slot and
++     * reconstructed as an integer by _new_long_object (never dereferenced);
++     * route through uintptr_t so the int->pointer cast is not provenance-free. */
++    _PyCrossInterpreterData_Init(data, tstate->interp, (void *)(uintptr_t)value, NULL,
+             _new_long_object);
+     // data->obj and data->free remain NULL
+     return 0;
+diff --git a/Python/dtoa.c b/Python/dtoa.c
+index 8bba06d3b23..415c8b3a938 100644
+--- a/Python/dtoa.c
++++ b/Python/dtoa.c
+@@ -350,6 +350,12 @@ Balloc(int k)
+         x = 1 << k;
+         len = (sizeof(Bigint) + (x-1)*sizeof(ULong) + sizeof(double) - 1)
+             /sizeof(double);
++#ifdef __CHERI_PURE_CAPABILITY__
++        /* AP36: Round len up to an even number of doubles so that each
++         * sub-allocation stays 16-byte aligned (_Alignof(void*) = 16,
++         * sizeof(double) = 8, so 2 doubles = 16 bytes). */
++        len = (len + 1) & ~1u;
++#endif
+         if (k <= Bigint_Kmax &&
+             pmem_next - private_mem + len <= (Py_ssize_t)Bigint_PREALLOC_SIZE
+         ) {
+diff --git a/Python/perf_jit_trampoline.c b/Python/perf_jit_trampoline.c
+index 0a8945958b4..9705913cbe7 100644
+--- a/Python/perf_jit_trampoline.c
++++ b/Python/perf_jit_trampoline.c
+@@ -585,7 +585,10 @@ static void perf_map_jit_write_entry(void *state, const void *code_addr,
+ 
+     perf_map_jit_write_fully(&ev, sizeof(ev));
+     perf_map_jit_write_fully(perf_map_entry, name_length+1);
+-    perf_map_jit_write_fully((void*)(base), size);
++    /* AP01: write the code bytes from the original tagged capability
++     * (code_addr), not from the integer `base`, which would form a
++     * provenance-free, non-dereferenceable pointer under purecap. */
++    perf_map_jit_write_fully(code_addr, size);
+     return;
+ }
+ 
+diff --git a/Python/pyarena.c b/Python/pyarena.c
+index ead03370d15..aa551cd9498 100644
+--- a/Python/pyarena.c
++++ b/Python/pyarena.c
+@@ -12,7 +12,11 @@
+ */
+ 
+ #define DEFAULT_BLOCK_SIZE 8192
++#if defined(__CHERI_PURE_CAPABILITY__)
++#define ALIGNMENT               16
++#else
+ #define ALIGNMENT               8
++#endif
+ 
+ typedef struct _block {
+     /* Total number of bytes owned by this block available to pass out.
+diff --git a/Python/pylifecycle.c b/Python/pylifecycle.c
+index a8852a88f94..426e100b3f2 100644
+--- a/Python/pylifecycle.c
++++ b/Python/pylifecycle.c
+@@ -117,7 +117,7 @@ __attribute__((
+ #endif
+ 
+ _PyRuntimeState _PyRuntime
+-#if defined(__linux__) && (defined(__GNUC__) || defined(__clang__))
++#if defined(__linux__) && (defined(__GNUC__) || defined(__clang__)) && !defined(__CHERI_PURE_CAPABILITY__)
+ __attribute__ ((section (".PyRuntime")))
+ #endif
+ = _PyRuntimeState_INIT(_PyRuntime, _Py_Debug_Cookie);
+diff --git a/Python/thread_pthread.h b/Python/thread_pthread.h
+index de95e733ce0..f30217f47d1 100644
+--- a/Python/thread_pthread.h
++++ b/Python/thread_pthread.h
+@@ -325,6 +325,64 @@ _pthread_t_to_ident(pthread_t value) {
+ #endif
+ }
+ 
++#if defined(__CHERI_PURE_CAPABILITY__)
++/* AP01/AP15 (CHERI purecap): a Python thread "ident" is the pthread_t ADDRESS
++ * (see _pthread_t_to_ident), so on a strict-purecap (null-DDC) target it cannot
++ * be turned back into the pthread_t CAPABILITY that pthread_* functions must
++ * dereference.  signal.pthread_kill(ident) would build an UNTAGGED pthread_t
++ * and fault with SEGV_CPERR.  Keep a small companion map ident -> live
++ * pthread_t, populated wherever a real capability is in hand (each thread
++ * start, and once per thread from PyThread_get_thread_ident_ex, which the main
++ * thread also reaches).  Registering refreshes the stored capability, so a
++ * reused ident self-heals.  Off CHERI none of this is compiled. */
++struct _py_pthread_ident_node {
++    PyThread_ident_t ident;
++    pthread_t th;
++    struct _py_pthread_ident_node *next;
++};
++static struct _py_pthread_ident_node *_py_pthread_ident_head = NULL;
++static pthread_mutex_t _py_pthread_ident_lock = PTHREAD_MUTEX_INITIALIZER;
++
++static void
++_py_pthread_ident_register(PyThread_ident_t ident, pthread_t th)
++{
++    pthread_mutex_lock(&_py_pthread_ident_lock);
++    struct _py_pthread_ident_node *n = _py_pthread_ident_head;
++    for (; n != NULL; n = n->next) {
++        if (n->ident == ident) {
++            n->th = th;   /* refresh the live capability */
++            pthread_mutex_unlock(&_py_pthread_ident_lock);
++            return;
++        }
++    }
++    n = PyMem_RawMalloc(sizeof(*n));
++    if (n != NULL) {
++        n->ident = ident;
++        n->th = th;
++        n->next = _py_pthread_ident_head;
++        _py_pthread_ident_head = n;
++    }
++    pthread_mutex_unlock(&_py_pthread_ident_lock);
++}
++
++int
++_Py_pthread_ident_to_handle(PyThread_ident_t ident, void **out_handle)
++{
++    int found = 0;
++    pthread_mutex_lock(&_py_pthread_ident_lock);
++    struct _py_pthread_ident_node *n = _py_pthread_ident_head;
++    for (; n != NULL; n = n->next) {
++        if (n->ident == ident) {
++            *out_handle = (void *)n->th;
++            found = 1;
++            break;
++        }
++    }
++    pthread_mutex_unlock(&_py_pthread_ident_lock);
++    return found;
++}
++#endif /* __CHERI_PURE_CAPABILITY__ */
++
+ int
+ PyThread_start_joinable_thread(void (*func)(void *), void *arg,
+                                PyThread_ident_t* ident, PyThread_handle_t* handle) {
+@@ -335,6 +393,9 @@ PyThread_start_joinable_thread(void (*func)(void *), void *arg,
+     *ident = _pthread_t_to_ident(th);
+     *handle = (PyThread_handle_t) th;
+     assert(th == (pthread_t) *handle);
++#if defined(__CHERI_PURE_CAPABILITY__)
++    _py_pthread_ident_register(*ident, th);
++#endif
+     return 0;
+ }
+ 
+@@ -346,6 +407,9 @@ PyThread_start_new_thread(void (*func)(void *), void *arg)
+         return PYTHREAD_INVALID_THREAD_ID;
+     }
+     pthread_detach(th);
++#if defined(__CHERI_PURE_CAPABILITY__)
++    _py_pthread_ident_register(_pthread_t_to_ident(th), th);
++#endif
+     return (unsigned long) _pthread_t_to_ident(th);;
+ }
+ 
+@@ -371,7 +435,19 @@ PyThread_get_thread_ident_ex(void) {
+     if (!initialized)
+         PyThread_init_thread();
+     threadid = pthread_self();
+-    return _pthread_t_to_ident(threadid);
++    PyThread_ident_t ident = _pthread_t_to_ident(threadid);
++#if defined(__CHERI_PURE_CAPABILITY__)
++    /* AP01/AP15: register this thread's live pthread_t once, so a later
++     * signal.pthread_kill(ident) from another thread can recover a usable
++     * capability.  The main thread is not started via do_start_joinable_thread,
++     * so this is where it (and any non-CPython thread) gets registered. */
++    static __thread int _py_pthread_self_registered = 0;
++    if (!_py_pthread_self_registered) {
++        _py_pthread_ident_register(ident, (pthread_t)threadid);
++        _py_pthread_self_registered = 1;
++    }
++#endif
++    return ident;
+ }
+ 
+ unsigned long

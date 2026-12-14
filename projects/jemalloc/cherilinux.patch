@@ -1,0 +1,982 @@
+diff --git a/configure.ac b/configure.ac
+index b049c892..f042c326 100644
+--- a/configure.ac
++++ b/configure.ac
+@@ -355,7 +355,17 @@ if test "x$enable_cxx" = "x1" ; then
+         JE_APPEND_VS(LIBS, -lstdc++)
+         ;;
+       libcxx)
++        dnl On the LLVM/Morello musl toolchain the C++ runtime is split:
++        dnl libc++ provides the standard library, but the low-level ABI
++        dnl (__cxa_*, __gxx_personality_v0, std::terminate, operator-new
++        dnl new-handler) lives in libc++abi and the unwinder in libunwind.
++        dnl Without them the shared libjemalloc.so (which uses C++ exceptions
++        dnl in jemalloc_cpp.cpp) has undefined references that break every
++        dnl downstream C++ link under --no-allow-shlib-undefined (the C++
++        dnl integration tests).  Link the full runtime.
+         JE_APPEND_VS(LIBS, -lc++)
++        JE_APPEND_VS(LIBS, -lc++abi)
++        JE_APPEND_VS(LIBS, -lunwind)
+         ;;
+       *)
+         dnl Probe for libstdc++ (the default when --with-cxx-stdlib is not given).
+@@ -444,7 +454,12 @@ if test "x${je_cv_msvc}" = "xyes" ; then
+   AC_MSG_RESULT([Using a predefined value for sizeof(void *): 4 for 32-bit, 8 for 64-bit])
+ else
+   AC_CHECK_SIZEOF([void *])
+-  if test "x${ac_cv_sizeof_void_p}" = "x8" ; then
++  if test "x${ac_cv_sizeof_void_p}" = "x16" ; then
++    dnl CHERI purecap: a pointer is a 128-bit capability (16 bytes). Pointer
++    dnl STORAGE width is 16, but size_t / virtual-address math stays 8-byte /
++    dnl 48-bit (see the LG_VADDR aarch64 branch and sc.h / bit_util.h). (AP11)
++    LG_SIZEOF_PTR=4
++  elif test "x${ac_cv_sizeof_void_p}" = "x8" ; then
+     LG_SIZEOF_PTR=3
+   elif test "x${ac_cv_sizeof_void_p}" = "x4" ; then
+     LG_SIZEOF_PTR=2
+@@ -551,7 +566,9 @@ if test "x$LG_VADDR" = "xdetect"; then
+         #aarch64 ILP32
+         LG_VADDR=32
+       else
+-        #aarch64 LP64
++        #aarch64 LP64, and Morello purecap (LG_SIZEOF_PTR=4): the significant
++        #virtual-address width is 48 regardless of the 16-byte capability
++        #storage width. (AP11)
+         LG_VADDR=48
+       fi
+       AC_MSG_RESULT([$LG_VADDR])
+@@ -840,7 +857,16 @@ case "${host}" in
+ 	AC_DEFINE([JEMALLOC_PURGE_MADVISE_DONTNEED_ZEROS], [ ], [ ])
+ 	AC_DEFINE([JEMALLOC_HAS_ALLOCA_H], [ ], [ ])
+ 	AC_DEFINE([JEMALLOC_THREADED_INIT], [ ], [ ])
+-	if test "${LG_SIZEOF_PTR}" = "3"; then
++	dnl AP59/AP62: the retain default is gated on an 8-byte pointer
++	dnl (LG_SIZEOF_PTR==3) as a proxy for "has a large virtual address
++	dnl space worth retaining". Under CHERI purecap LG_SIZEOF_PTR==4
++	dnl (16-byte capabilities) while the significant VA is still 48-bit,
++	dnl so retain is equally appropriate -- and it is REQUIRED for
++	dnl correctness here: with retain off, jemalloc munmaps freed and
++	dnl coalesced extents, and a munmap that spans or sub-divides a
++	dnl PCuABI reservation fails ("Bad memory reservation"/EINVAL).
++	dnl Retain keeps whole reservations mapped and purges via madvise.
++	if test "${LG_SIZEOF_PTR}" = "3" || test "${LG_SIZEOF_PTR}" = "4"; then
+ 	  default_retain="1"
+ 	fi
+ 	zero_realloc_default_free="1"
+@@ -2504,6 +2530,20 @@ fi
+ AC_SUBST([enable_lazy_lock])
+ 
+ dnl Automatically configure TLS.
++dnl CHERI purecap (Morello/musl): the runtime TLS setup places a 16-byte-aligned
++dnl __thread object's data one capability width (16 bytes) away from where
++dnl &tlsvar resolves (a TCB-gap ABI disagreement between the linker and the musl
++dnl static/dynamic TLS setup). The whole tsd_t block is therefore offset by 16 at
++dnl runtime, so its statically-initialized fields are misread -- e.g. tsd.arena
++dnl reads the arena_decay_ticker initializer {1000,1000} and the first malloc
++dnl dereferences a bogus arena (CHERITAG). Reproducible with a ~20-line standalone
++dnl program using a 16-aligned __thread struct, so it is a platform limitation, not
++dnl a jemalloc bug. Force the pthread-based generic TSD backend (tsd_generic.h),
++dnl whose tsd lives in a heap/global wrapper reached via pthread_getspecific and so
++dnl never relies on __thread layout. Keyed on sizeof(void *) == 16 (purecap).
++if test "x${ac_cv_sizeof_void_p}" = "x16" ; then
++  force_tls="0"
++fi
+ if test "x${force_tls}" = "x1" ; then
+   enable_tls="1"
+ elif test "x${force_tls}" = "x0" ; then
+diff --git a/include/jemalloc/internal/atomic.h b/include/jemalloc/internal/atomic.h
+index f80e5640..4fc32f7d 100644
+--- a/include/jemalloc/internal/atomic.h
++++ b/include/jemalloc/internal/atomic.h
+@@ -75,7 +75,13 @@
+  * Not all platforms have 64-bit atomics.  If we do, this #define exposes that
+  * fact.
+  */
+-#if (LG_SIZEOF_PTR == 3 || LG_SIZEOF_INT == 3)
++/*
++ * LG_SIZEOF_PTR == 4 is CHERI purecap: the pointer is a 16-byte capability but
++ * the target (Morello/aarch64) has native 64-bit atomics, so expose them just
++ * as on an 8-byte-pointer 64-bit target.  Pointer storage width is not the
++ * atomic-integer width. (AP59)
++ */
++#if (LG_SIZEOF_PTR == 3 || LG_SIZEOF_PTR == 4 || LG_SIZEOF_INT == 3)
+ #	define JEMALLOC_ATOMIC_U64
+ #endif
+ 
+diff --git a/include/jemalloc/internal/bit_util.h b/include/jemalloc/internal/bit_util.h
+index cfd95c4e..7f51f6ad 100644
+--- a/include/jemalloc/internal/bit_util.h
++++ b/include/jemalloc/internal/bit_util.h
+@@ -295,7 +295,16 @@ cfs_lu(unsigned long *bitmap) {
+ 
+ static inline unsigned
+ ffs_zu(size_t x) {
+-#if LG_SIZEOF_PTR == LG_SIZEOF_INT
++#if LG_SIZEOF_PTR == 4
++	/*
++	 * CHERI purecap: LG_SIZEOF_PTR == 4 (16-byte capability) but size_t is
++	 * still 8 bytes == unsigned long, so operate on it as unsigned long.
++	 * Pointer storage width is not size_t width. Keyed on the config-generated
++	 * LG_SIZEOF_PTR (not __CHERI_PURE_CAPABILITY__) so the target-less `-MM`
++	 * dependency-generation pass takes this branch too. (AP11/AP59)
++	 */
++	return ffs_lu(x);
++#elif LG_SIZEOF_PTR == LG_SIZEOF_INT
+ 	return ffs_u(x);
+ #elif LG_SIZEOF_PTR == LG_SIZEOF_LONG
+ 	return ffs_lu(x);
+@@ -308,7 +317,16 @@ ffs_zu(size_t x) {
+ 
+ static inline unsigned
+ fls_zu(size_t x) {
+-#if LG_SIZEOF_PTR == LG_SIZEOF_INT
++#if LG_SIZEOF_PTR == 4
++	/*
++	 * CHERI purecap: LG_SIZEOF_PTR == 4 (16-byte capability) but size_t is
++	 * still 8 bytes == unsigned long, so operate on it as unsigned long.
++	 * Pointer storage width is not size_t width. Keyed on the config-generated
++	 * LG_SIZEOF_PTR (not __CHERI_PURE_CAPABILITY__) so the target-less `-MM`
++	 * dependency-generation pass takes this branch too. (AP11/AP59)
++	 */
++	return fls_lu(x);
++#elif LG_SIZEOF_PTR == LG_SIZEOF_INT
+ 	return fls_u(x);
+ #elif LG_SIZEOF_PTR == LG_SIZEOF_LONG
+ 	return fls_lu(x);
+@@ -387,7 +405,15 @@ pow2_ceil_u32(uint32_t x) {
+ /* Compute the smallest power of 2 that is >= x. */
+ static inline size_t
+ pow2_ceil_zu(size_t x) {
+-#if (LG_SIZEOF_PTR == 3)
++/*
++ * size_t is 64-bit whenever LG_SIZEOF_PTR is 3 (8-byte pointer) OR 4 (CHERI
++ * purecap 16-byte capability — pointer STORAGE is 16 bytes but size_t is still
++ * 8).  Gating only on == 3 sends purecap down the 32-bit path and truncates
++ * 64-bit size-class values, which makes the size-class math at malloc_init
++ * non-terminating.  Pointer storage width must not proxy for size_t width.
++ * (AP59)
++ */
++#if (LG_SIZEOF_PTR == 3 || LG_SIZEOF_PTR == 4)
+ 	return pow2_ceil_u64(x);
+ #else
+ 	return pow2_ceil_u32(x);
+@@ -397,7 +423,8 @@ pow2_ceil_zu(size_t x) {
+ static inline unsigned
+ lg_floor(size_t x) {
+ 	util_assume(x != 0);
+-#if (LG_SIZEOF_PTR == 3)
++#if (LG_SIZEOF_PTR == 3 || LG_SIZEOF_PTR == 4)
++	/* 64-bit size_t on both 8-byte-pointer and CHERI purecap targets. (AP59) */
+ 	return fls_u64(x);
+ #else
+ 	return fls_u32(x);
+diff --git a/include/jemalloc/internal/edata.h b/include/jemalloc/internal/edata.h
+index 198d55e1..4bfba0c7 100644
+--- a/include/jemalloc/internal/edata.h
++++ b/include/jemalloc/internal/edata.h
+@@ -785,7 +785,17 @@ edata_cmp_summary_get(const edata_t *edata) {
+ #ifdef JEMALLOC_HAVE_INT128
+ JEMALLOC_ALWAYS_INLINE unsigned __int128
+ edata_cmp_summary_encode(edata_cmp_summary_t src) {
+-	return ((unsigned __int128)src.sn << 64) | src.addr;
++	/*
++	 * AP50: src.addr is a uintptr_t, which under CHERI purecap is a 128-bit
++	 * capability (unsigned __intcap).  OR-ing it directly against an
++	 * (unsigned __int128) promotes the whole expression to capability
++	 * arithmetic, which operates on the 64-bit address and DISCARDS the
++	 * high (sn << 64) bits — so every summary would compare equal on sn and
++	 * extent fit selection would pick the wrong (non-oldest) extent.  Cast
++	 * the capability operand to a plain 64-bit integer first so the shift/OR
++	 * stays a true 128-bit integer operation (addresses are < 2**64).
++	 */
++	return ((unsigned __int128)src.sn << 64) | (uint64_t)src.addr;
+ }
+ 
+ static inline int
+diff --git a/include/jemalloc/internal/jemalloc_internal_inlines_c.h b/include/jemalloc/internal/jemalloc_internal_inlines_c.h
+index 6bec6d6f..918f27cd 100644
+--- a/include/jemalloc/internal/jemalloc_internal_inlines_c.h
++++ b/include/jemalloc/internal/jemalloc_internal_inlines_c.h
+@@ -22,6 +22,43 @@
+ #define TCACHE_IND_AUTOMATIC ((unsigned)-2)
+ #define ARENA_IND_AUTOMATIC ((unsigned)-1)
+ 
++/*
++ * CHERI spatial safety (faithful purecap allocator).
++ *
++ * Narrow a capability that is about to be handed to the user down to its
++ * allocation's USABLE (size-class) size. This is applied ONLY at the public
++ * return boundary (the mint helpers below + the malloc fastpath + the realloc
++ * return). Internal/metadata allocations (base, rtree, extent, tcache stacks)
++ * pass is_internal=true and keep extent-wide bounds so the allocator keeps
++ * working; only the pointer handed to the application is narrowed.
++ *
++ * - The capability's ADDRESS is unchanged, so free()/realloc()/malloc_usable_size()
++ *   resolve the extent by address in the rtree exactly as before (AP56-safe).
++ * - Bounds are set to the usable size, NOT the smaller requested size, so a
++ *   program may legally write up to malloc_usable_size() and stay in-bounds.
++ * - __builtin_cheri_bounds_set rounds the length UP to the nearest representable
++ *   bound when usize is not exactly representable (large allocations, where the
++ *   smallest imprecise bound on Morello is ~16 KiB). It never narrows below the
++ *   request, so the deref of [ptr, ptr+usize) can never CHERIBNDERR. jemalloc's
++ *   large extents are page-aligned (LG_PAGE=16 here) and at least usize, so the
++ *   outward rounding stays within the mapping and the base stays == ptr.
++ */
++#if defined(__CHERI_PURE_CAPABILITY__)
++JEMALLOC_ALWAYS_INLINE void *
++cheri_narrow_usable(void *ptr, size_t usize) {
++	if (unlikely(ptr == NULL) || unlikely(usize == 0)) {
++		return ptr;
++	}
++	return __builtin_cheri_bounds_set(ptr, usize);
++}
++#else
++JEMALLOC_ALWAYS_INLINE void *
++cheri_narrow_usable(void *ptr, size_t usize) {
++	(void)usize;
++	return ptr;
++}
++#endif
++
+ /*
+  * Translating the names of the 'i' functions:
+  *   Abbreviations used in the first part of the function name (before
+@@ -73,6 +110,10 @@ iallocztm_explicit_slab(tsdn_t *tsdn, size_t size, szind_t ind, bool zero,
+ 	if (config_stats && is_internal && likely(ret != NULL)) {
+ 		arena_internal_add(iaalloc(tsdn, ret), isalloc(tsdn, ret));
+ 	}
++	/* Narrow only user-facing capabilities; internal ones stay extent-wide. */
++	if (!is_internal && likely(ret != NULL)) {
++		ret = cheri_narrow_usable(ret, isalloc(tsdn, ret));
++	}
+ 	return ret;
+ }
+ 
+@@ -109,6 +150,10 @@ ipallocztm_explicit_slab(tsdn_t *tsdn, size_t usize, size_t alignment,
+ 	if (config_stats && is_internal && likely(ret != NULL)) {
+ 		arena_internal_add(iaalloc(tsdn, ret), isalloc(tsdn, ret));
+ 	}
++	/* Narrow only user-facing capabilities; internal ones stay extent-wide. */
++	if (!is_internal && likely(ret != NULL)) {
++		ret = cheri_narrow_usable(ret, usize);
++	}
+ 	return ret;
+ }
+ 
+@@ -210,17 +255,32 @@ iralloct_explicit_slab(tsdn_t *tsdn, void *ptr, size_t oldsize, size_t size,
+ 	    tsdn_witness_tsdp_get(tsdn), WITNESS_RANK_CORE, 0);
+ 
+ 	if (alignment != 0
+-	    && ((uintptr_t)ptr & ((uintptr_t)alignment - 1)) != 0) {
++	    && ((uint64_t)(uintptr_t)ptr & (alignment - 1)) != 0) {
+ 		/*
+ 		 * Existing object alignment is inadequate; allocate new space
+-		 * and copy.
++		 * and copy. The alignment test is on ptr's address only; doing it
++		 * on the 64-bit address (not the capability-typed uintptr_t) avoids
++		 * the CHERI provenance-ambiguity warning. (AP50)
+ 		 */
+ 		return iralloct_realign(tsdn, ptr, oldsize, size, alignment,
+ 		    zero, slab, tcache, arena);
+ 	}
+ 
+-	return malloc_dispatch_ralloc(
++	void *rret = malloc_dispatch_ralloc(
+ 	    tsdn, arena, ptr, oldsize, size, alignment, zero, slab, tcache);
++	/*
++	 * CHERI: narrow the realloc return to its usable size. The in-place-small
++	 * path returns the (already-narrowed, same-size-class) input ptr, so this
++	 * is idempotent there; the large in-place and move paths return an
++	 * extent-wide capability re-derived from internal state (edata_addr_get /
++	 * a fresh allocation), which must be narrowed here. Widening never occurs
++	 * because jemalloc only returns the input ptr when the size class is
++	 * unchanged. (The realign branch above already returns a narrowed cap.)
++	 */
++	if (likely(rret != NULL)) {
++		rret = cheri_narrow_usable(rret, isalloc(tsdn, rret));
++	}
++	return rret;
+ }
+ 
+ JEMALLOC_ALWAYS_INLINE void *
+@@ -247,11 +307,44 @@ ixalloc(tsdn_t *tsdn, void *ptr, size_t oldsize, size_t size, size_t extra,
+ 	    tsdn_witness_tsdp_get(tsdn), WITNESS_RANK_CORE, 0);
+ 
+ 	if (alignment != 0
+-	    && ((uintptr_t)ptr & ((uintptr_t)alignment - 1)) != 0) {
+-		/* Existing object alignment is inadequate. */
++	    && ((uint64_t)(uintptr_t)ptr & (alignment - 1)) != 0) {
++		/*
++		 * Existing object alignment is inadequate. The alignment test is on
++		 * ptr's address only; doing it on the 64-bit address (not the
++		 * capability-typed uintptr_t) avoids the CHERI provenance-ambiguity
++		 * warning. (AP50)
++		 */
++		*newsize = oldsize;
++		return true;
++	}
++
++#if defined(__CHERI_PURE_CAPABILITY__)
++	/*
++	 * CHERI: xallocx() grows an allocation IN PLACE and returns a size_t, not
++	 * a new capability. The capability the caller already holds was narrowed
++	 * to its usable (oldsize) bound at the public mint point
++	 * (cheri_narrow_usable), and CHERI capabilities are MONOTONIC: a narrowed
++	 * capability can never be widened, and the xallocx() ABI has no way to
++	 * hand back a wider one. So in-place GROWTH is fundamentally impossible
++	 * under purecap -- if we grew the backing region, the caller would read
++	 * the grown tail through a stale, tight capability and take a CHERIBNDERR.
++	 *
++	 * Therefore cap the achievable size at the allocation's current usable
++	 * size (no growth): a request whose minimum (size) exceeds oldsize is
++	 * declined outright (caller must fall back to rallocx(), which returns a
++	 * FRESH, correctly re-narrowed capability); any `extra` that would push
++	 * past oldsize is clamped away. Shrink and same-size requests stay within
++	 * the narrowed bound and are handled normally below (monotonic narrowing
++	 * is permitted).
++	 */
++	if (size > oldsize) {
+ 		*newsize = oldsize;
+ 		return true;
+ 	}
++	if (extra > oldsize - size) {
++		extra = oldsize - size;
++	}
++#endif
+ 
+ 	return arena_ralloc_no_move(
+ 	    tsdn, ptr, oldsize, size, extra, zero, newsize);
+@@ -356,12 +449,14 @@ imalloc_fastpath(size_t size, void *(fallback_alloc)(size_t)) {
+ 	ret = cache_bin_alloc_easy(bin, &tcache_success);
+ 	if (tcache_success) {
+ 		fastpath_success_finish(tsd, allocated_after, bin, ret);
+-		return ret;
++		/* CHERI: narrow the fastpath return (bypasses iallocztm). */
++		return cheri_narrow_usable(ret, usize);
+ 	}
+ 	ret = cache_bin_alloc(bin, &tcache_success);
+ 	if (tcache_success) {
+ 		fastpath_success_finish(tsd, allocated_after, bin, ret);
+-		return ret;
++		/* CHERI: narrow the fastpath return (bypasses iallocztm). */
++		return cheri_narrow_usable(ret, usize);
+ 	}
+ 
+ 	return fallback_alloc(size);
+diff --git a/include/jemalloc/internal/prng.h b/include/jemalloc/internal/prng.h
+index 04049519..d508efff 100644
+--- a/include/jemalloc/internal/prng.h
++++ b/include/jemalloc/internal/prng.h
+@@ -46,7 +46,12 @@ JEMALLOC_ALWAYS_INLINE size_t
+ prng_state_next_zu(size_t state) {
+ #if LG_SIZEOF_PTR == 2
+ 	return (state * PRNG_A_32) + PRNG_C_32;
+-#elif LG_SIZEOF_PTR == 3
++#elif LG_SIZEOF_PTR == 3 || LG_SIZEOF_PTR == 4
++	/*
++	 * 64-bit size_t.  On CHERI purecap (LG_SIZEOF_PTR == 4) the pointer is a
++	 * 16-byte capability, but `state` is a size_t and still 8 bytes, so use
++	 * the 64-bit PRNG constants. (AP11/AP59)
++	 */
+ 	return (state * PRNG_A_64) + PRNG_C_64;
+ #else
+ #	error Unsupported pointer size
+@@ -86,11 +91,22 @@ prng_lg_range_u64(uint64_t *state, unsigned lg_range) {
+ 
+ JEMALLOC_ALWAYS_INLINE size_t
+ prng_lg_range_zu(size_t *state, unsigned lg_range) {
++	/*
++	 * AP59: this is the size_t PRNG, so the full range is the number of
++	 * bits in a size_t, NOT in a pointer.  `ZU(1) << (3 + LG_SIZEOF_PTR)`
++	 * uses pointer STORAGE width as a proxy; under CHERI purecap
++	 * LG_SIZEOF_PTR==4 makes it 128, so the shift below becomes
++	 * `*state >> (128 - lg_range)` and shifts a 64-bit size_t by >= 64 for
++	 * every lg_range <= 64 — undefined behavior yielding non-deterministic
++	 * garbage.  size_t is 8 bytes whether LG_SIZEOF_PTR is 3 or 4, so use
++	 * its true bit width (== 64, identical to the non-CHERI value).
++	 */
++	size_t lg_range_max = sizeof(size_t) << 3;
+ 	assert(lg_range > 0);
+-	assert(lg_range <= ZU(1) << (3 + LG_SIZEOF_PTR));
++	assert(lg_range <= lg_range_max);
+ 
+ 	*state = prng_state_next_zu(*state);
+-	size_t ret = *state >> ((ZU(1) << (3 + LG_SIZEOF_PTR)) - lg_range);
++	size_t ret = *state >> (lg_range_max - lg_range);
+ 
+ 	return ret;
+ }
+diff --git a/include/jemalloc/internal/rb.h b/include/jemalloc/internal/rb.h
+index 58510e4d..a4798904 100644
+--- a/include/jemalloc/internal/rb.h
++++ b/include/jemalloc/internal/rb.h
+@@ -25,7 +25,19 @@
+  *******************************************************************************
+  */
+ 
+-#ifndef __PGI
++/*
++ * CHERI purecap: do NOT define RB_COMPACT.  The compact layout packs the
++ * red/black color bit into the low bit of the right-child POINTER, which on a
++ * capability target means either rebuilding the child pointer from a masked
++ * integer (clears the tag -> CHERITAG 0xa on node deref) or carrying the bit in
++ * the pointer's address and masking it on every access.  The latter compiles
++ * clean but is fragile and was observed to make the tree non-terminating at
++ * runtime.  The non-compact layout stores a real `a_type *rbn_right` plus a
++ * separate `bool rbn_red` field, so the child capability is never perturbed and
++ * the color is an ordinary scalar -- provably tag-safe, one extra word per node.
++ * This mirrors the rtree RTREE_LEAF_COMPACT guard.  (AP15 / AP01 / AP50.)
++ */
++#if !defined(__PGI) && !defined(__CHERI_PURE_CAPABILITY__)
+ #	define RB_COMPACT
+ #endif
+ 
+diff --git a/include/jemalloc/internal/rtree.h b/include/jemalloc/internal/rtree.h
+index 07205958..45cbc15a 100644
+--- a/include/jemalloc/internal/rtree.h
++++ b/include/jemalloc/internal/rtree.h
+@@ -34,7 +34,15 @@
+ #	error Unsupported number of significant virtual address bits
+ #endif
+ /* Use compact leaf representation if virtual address encoding allows. */
+-#if RTREE_NHIB >= LG_CEIL(SC_NSIZES)
++/*
++ * CHERI purecap: the compact leaf packs the edata_t* and its metadata into a
++ * single pointer-width word and rebuilds the pointer from masked bits on every
++ * lookup (rtree_leaf_elm_bits_decode), which strips the capability tag and
++ * faults CHERITAG(0xa) on the next deref (i.e. on every free/lookup). Force the
++ * non-compact representation (separate atomic_p_t le_edata capability slot +
++ * atomic_u_t le_metadata) so the live capability is preserved. (AP15/AP01)
++ */
++#if RTREE_NHIB >= LG_CEIL(SC_NSIZES) && !defined(__CHERI_PURE_CAPABILITY__)
+ #	define RTREE_LEAF_COMPACT
+ #endif
+ 
+@@ -149,7 +157,13 @@ rtree_leaf_maskbits(void) {
+ JEMALLOC_ALWAYS_INLINE uintptr_t
+ rtree_leafkey(uintptr_t key) {
+ 	uintptr_t mask = ~((ZU(1) << rtree_leaf_maskbits()) - 1);
+-	return (key & mask);
++	/*
++	 * This is a radix-tree address key, never rebuilt into a pointer, so the
++	 * mask is a pure-address operation. Under CHERI purecap both `key` and
++	 * `mask` are capability-typed uintptr_t; doing the AND on the 64-bit
++	 * address avoids the provenance-ambiguity warning. (AP50/AP15)
++	 */
++	return (uintptr_t)((uint64_t)key & (uint64_t)mask);
+ }
+ 
+ JEMALLOC_ALWAYS_INLINE size_t
+@@ -165,7 +179,12 @@ rtree_subkey(uintptr_t key, unsigned level) {
+ 	unsigned  shiftbits = ptrbits - cumbits;
+ 	unsigned  maskbits = rtree_levels[level].bits;
+ 	uintptr_t mask = (ZU(1) << maskbits) - 1;
+-	return ((key >> shiftbits) & mask);
++	/*
++	 * Radix-tree subkey (an array index), never rebuilt into a pointer. Under
++	 * CHERI purecap both operands are capability-typed uintptr_t; do the AND on
++	 * the 64-bit address to avoid the provenance-ambiguity warning. (AP50/AP15)
++	 */
++	return (uintptr_t)(((uint64_t)key >> shiftbits) & (uint64_t)mask);
+ }
+ 
+ /*
+diff --git a/include/jemalloc/internal/sc.h b/include/jemalloc/internal/sc.h
+index 1fd077e2..63137409 100644
+--- a/include/jemalloc/internal/sc.h
++++ b/include/jemalloc/internal/sc.h
+@@ -182,7 +182,22 @@
+  * characteristics.
+  */
+ #define SC_NGROUP (1ULL << SC_LG_NGROUP)
++#if LG_SIZEOF_PTR == 4
++/*
++ * CHERI purecap: "pointer bits" here means the width of the largest
++ * representable allocation SIZE, i.e. the 8-byte size_t (64 bits) — NOT the
++ * 16-byte capability storage width.  Using (1<<LG_SIZEOF_PTR)*8 == 128 here
++ * makes SC_LG_BASE_MAX 126 and sends the size-class construction loop in
++ * sc.c:size_classes() up to 2**126, which never terminates in practice (it
++ * spins before main() in malloc_init).  size_t is 8 bytes, so use 64 — the
++ * same value an ordinary 8-byte-pointer / 64-bit target computes.  sc.c's
++ * size_classes() is passed a matching lg_ptr_size of 3 (see sc_data_init).
++ * Pointer STORAGE width must not be a proxy for size_t width. (AP59)
++ */
++#define SC_PTR_BITS 64
++#else
+ #define SC_PTR_BITS ((1ULL << LG_SIZEOF_PTR) * 8)
++#endif
+ #define SC_NTINY (LG_QUANTUM - SC_LG_TINY_MIN)
+ #define SC_LG_TINY_MAXCLASS (LG_QUANTUM > SC_LG_TINY_MIN ? LG_QUANTUM - 1 : -1)
+ #define SC_NPSEUDO SC_NGROUP
+@@ -272,7 +287,13 @@
+  * The largest size class supported.  Spell this out directly to avoid
+  * expanding subtractive arithmetic at every use site.
+  */
+-#if LG_SIZEOF_PTR == 3
++#if LG_SIZEOF_PTR == 4 || LG_SIZEOF_PTR == 3
++/*
++ * 64-bit size_t.  On CHERI purecap (LG_SIZEOF_PTR == 4) the pointer is a
++ * 16-byte capability, but size_t is still 8 bytes, so the size-class ceiling
++ * is the same 64-bit value as the ordinary 8-byte-pointer / 64-bit case.
++ * Pointer STORAGE width must not be used as a proxy for size_t width. (AP11/AP59)
++ */
+ #	define SC_LARGE_MAXCLASS 0x7000000000000000ULL
+ #elif LG_SIZEOF_PTR == 2
+ #	define SC_LARGE_MAXCLASS 0x70000000ULL
+diff --git a/src/background_thread.c b/src/background_thread.c
+index 2472bc9f..30513614 100644
+--- a/src/background_thread.c
++++ b/src/background_thread.c
+@@ -445,8 +445,7 @@ check_background_thread_creation(tsd_t *tsd,
+ 
+ 		pre_reentrancy(tsd, NULL);
+ 		int err = background_thread_create_signals_masked(&info->thread,
+-		    /* NOLINTNEXTLINE(performance-no-int-to-ptr) */
+-		    NULL, background_thread_entry, (void *)(uintptr_t)i);
++		    NULL, background_thread_entry, (void *)info);
+ 		post_reentrancy(tsd);
+ 
+ 		if (err == 0) {
+@@ -554,7 +553,15 @@ background_work(tsd_t *tsd, unsigned ind) {
+ 
+ static void *
+ background_thread_entry(void *ind_arg) {
+-	unsigned thread_ind = (unsigned)(uintptr_t)ind_arg;
++	/*
++	 * The thread index is carried as the &background_thread_info[ind]
++	 * element pointer (a real capability), not as an integer forged into a
++	 * void * -- on CHERI purecap the latter is a provenance-free cast that
++	 * yields an untagged, non-dereferenceable pointer (AP81,
++	 * -Wcheri-capability-misuse).  Recover the index by pointer difference.
++	 */
++	unsigned thread_ind = (unsigned)((background_thread_info_t *)ind_arg
++	    - background_thread_info);
+ 	assert(thread_ind < max_background_threads);
+ #	ifdef JEMALLOC_HAVE_PTHREAD_SETNAME_NP
+ 	pthread_setname_np(pthread_self(), "jemalloc_bg_thd");
+@@ -625,8 +632,7 @@ background_thread_create_locked(tsd_t *tsd, unsigned arena_ind) {
+ 	 * background threads with the underlying pthread_create.
+ 	 */
+ 	int err = background_thread_create_signals_masked(&info->thread, NULL,
+-	    /* NOLINTNEXTLINE(performance-no-int-to-ptr) */
+-	    background_thread_entry, (void *)thread_ind);
++	    background_thread_entry, (void *)info);
+ 	post_reentrancy(tsd);
+ 
+ 	if (err != 0) {
+diff --git a/src/ctl.c b/src/ctl.c
+index 533cbc96..1538bd45 100644
+--- a/src/ctl.c
++++ b/src/ctl.c
+@@ -1903,6 +1903,28 @@ ctl_assured_write(void *dst, size_t dst_size, const void *newp,
+ 	return 0;
+ }
+ 
++#if defined(__CHERI_PURE_CAPABILITY__)
++/*
++ * On CHERI purecap, oldp is a caller-provided buffer of unknown alignment and a
++ * ctl value may be a capability (e.g. the const char * "version" and "opt.*"
++ * ctls).  Routing the out-copy through this non-inlined helper keeps the size
++ * opaque, so the compiler emits the libc memcpy *call* -- which preserves the
++ * capability tag when oldp is capability-aligned (the normal case: callers read
++ * a pointer ctl into a void-pointer or const char * variable) and is byte-safe
++ * when it is not -- instead of inlining an underaligned capability store it has to
++ * guard at runtime (-Wcheri-inefficient, AP49).  We deliberately do NOT
++ * __builtin_assume_aligned(oldp): the mallctl API does not require the output
++ * buffer to be 16-byte aligned, and assuming it would turn a legitimately
++ * misaligned read into a SIGBUS instead of the current safe memcpy.
++ */
++static JEMALLOC_NOINLINE void
++ctl_memcpy_to_user(void *oldp, const void *src, size_t copylen) {
++	memcpy(oldp, src, copylen);
++}
++#else
++#define ctl_memcpy_to_user(oldp, src, copylen) memcpy(oldp, src, copylen)
++#endif
++
+ static inline int
+ ctl_read(void *oldp, size_t *oldlenp, const void *src, size_t src_size) {
+ 	if (oldp == NULL || oldlenp == NULL) {
+@@ -1911,11 +1933,11 @@ ctl_read(void *oldp, size_t *oldlenp, const void *src, size_t src_size) {
+ 	const size_t oldlen = *oldlenp;
+ 	if (oldlen != src_size) {
+ 		size_t copylen = (src_size <= oldlen) ? src_size : oldlen;
+-		memcpy(oldp, src, copylen);
++		ctl_memcpy_to_user(oldp, src, copylen);
+ 		*oldlenp = copylen;
+ 		return EINVAL;
+ 	}
+-	memcpy(oldp, src, src_size);
++	ctl_memcpy_to_user(oldp, src, src_size);
+ 	return 0;
+ }
+ 
+diff --git a/src/sc.c b/src/sc.c
+index 0c4d445e..ca617dd6 100644
+--- a/src/sc.c
++++ b/src/sc.c
+@@ -254,8 +254,22 @@ size_classes(
+ 
+ void
+ sc_data_init(sc_data_t *sc_data) {
++	/*
++	 * lg_ptr_size here selects ptr_bits = (1<<lg_ptr_size)*8, the width of
++	 * the largest representable allocation size.  That is the size_t width
++	 * (8 bytes), NOT the pointer storage width: on CHERI purecap
++	 * LG_SIZEOF_PTR == 4 (16-byte capability) would make ptr_bits 128 and
++	 * send the construction loop up to 2**126 (non-terminating at init).
++	 * Pass 3 under purecap so ptr_bits == 64, matching sc.h's SC_PTR_BITS.
++	 * (AP59)
++	 */
++#if LG_SIZEOF_PTR == 4
++	size_classes(sc_data, 3, LG_QUANTUM, SC_LG_TINY_MIN,
++	    SC_LG_MAX_LOOKUP, LG_PAGE, SC_LG_NGROUP);
++#else
+ 	size_classes(sc_data, LG_SIZEOF_PTR, LG_QUANTUM, SC_LG_TINY_MIN,
+ 	    SC_LG_MAX_LOOKUP, LG_PAGE, SC_LG_NGROUP);
++#endif
+ 
+ 	sc_data->initialized = true;
+ }
+diff --git a/test/include/test/jemalloc_test.h.in b/test/include/test/jemalloc_test.h.in
+index 8a1fcf69..3586cf90 100644
+--- a/test/include/test/jemalloc_test.h.in
++++ b/test/include/test/jemalloc_test.h.in
+@@ -158,6 +158,21 @@ extern "C" {
+ #else
+ #define TEST_MALLOC_SIZE malloc_size
+ #endif
++
++/*
++ * Several integration tests step `size` by (alignment >> (LG_SIZEOF_PTR - 1)) - 1,
++ * i.e. they use the pointer-STORAGE width (LG_SIZEOF_PTR) as a proxy for the
++ * 8-byte machine word. Under CHERI purecap LG_SIZEOF_PTR == 4 (16-byte
++ * capabilities) while size_t is still 8 bytes, so for alignment == 8 the step
++ * underflows to 0 and the size loop never terminates (AP59 — pointer-storage
++ * width misused as an integer-width proxy). Step by the size_t/word width
++ * (lg == 3) instead, which reproduces the exact non-CHERI iteration pattern.
++ */
++#if defined(__CHERI_PURE_CAPABILITY__)
++#define TEST_LG_SIZEOF_WORD 3
++#else
++#define TEST_LG_SIZEOF_WORD LG_SIZEOF_PTR
++#endif
+ /******************************************************************************/
+ /*
+  * Define always-enabled assertion macros, so that test assertions execute even
+diff --git a/test/integration/aligned_alloc.c b/test/integration/aligned_alloc.c
+index 1cf2a2f1..4cbef5e9 100644
+--- a/test/integration/aligned_alloc.c
++++ b/test/integration/aligned_alloc.c
+@@ -47,7 +47,7 @@ TEST_BEGIN(test_oom_errors) {
+ 	size_t alignment, size;
+ 	void  *p;
+ 
+-#if LG_SIZEOF_PTR == 3
++#if TEST_LG_SIZEOF_WORD == 3
+ 	alignment = UINT64_C(0x8000000000000000);
+ 	size = UINT64_C(0x8000000000000000);
+ #else
+@@ -59,7 +59,7 @@ TEST_BEGIN(test_oom_errors) {
+ 	expect_false(p != NULL || get_errno() != ENOMEM,
+ 	    "Expected error for aligned_alloc(%zu, %zu)", alignment, size);
+ 
+-#if LG_SIZEOF_PTR == 3
++#if TEST_LG_SIZEOF_WORD == 3
+ 	alignment = UINT64_C(0x4000000000000000);
+ 	size = UINT64_C(0xc000000000000001);
+ #else
+@@ -72,7 +72,7 @@ TEST_BEGIN(test_oom_errors) {
+ 	    "Expected error for aligned_alloc(%zu, %zu)", alignment, size);
+ 
+ 	alignment = 0x10LU;
+-#if LG_SIZEOF_PTR == 3
++#if TEST_LG_SIZEOF_WORD == 3
+ 	size = UINT64_C(0xfffffffffffffff0);
+ #else
+ 	size = 0xfffffff0LU;
+@@ -100,7 +100,7 @@ TEST_BEGIN(test_alignment_and_size) {
+ 	for (alignment = 8; alignment <= MAXALIGN; alignment <<= 1) {
+ 		total = 0;
+ 		for (size = 1; size < 3 * alignment && size < (1U << 31);
+-		     size += (alignment >> (LG_SIZEOF_PTR - 1)) - 1) {
++		     size += (alignment >> (TEST_LG_SIZEOF_WORD - 1)) - 1) {
+ 			for (i = 0; i < NITER; i++) {
+ 				ps[i] = aligned_alloc(alignment, size);
+ 				if (ps[i] == NULL) {
+diff --git a/test/integration/mallocx.c b/test/integration/mallocx.c
+index c7ed0fb9..49850683 100644
+--- a/test/integration/mallocx.c
++++ b/test/integration/mallocx.c
+@@ -142,7 +142,7 @@ TEST_BEGIN(test_oom) {
+ 	}
+ 	purge();
+ 
+-#if LG_SIZEOF_PTR == 3
++#if TEST_LG_SIZEOF_WORD == 3
+ 	expect_ptr_null(mallocx(0x8000000000000000ULL,
+ 	                    MALLOCX_ALIGN(0x8000000000000000ULL)),
+ 	    "Expected OOM for mallocx()");
+@@ -219,7 +219,7 @@ TEST_BEGIN(test_alignment_and_size) {
+ 	for (alignment = 8; alignment <= MAXALIGN; alignment <<= 1) {
+ 		total = 0;
+ 		for (sz = 1; sz < 3 * alignment && sz < (1U << 31);
+-		     sz += (alignment >> (LG_SIZEOF_PTR - 1)) - 1) {
++		     sz += (alignment >> (TEST_LG_SIZEOF_WORD - 1)) - 1) {
+ 			for (i = 0; i < NITER; i++) {
+ 				nsz = nallocx(sz,
+ 				    MALLOCX_ALIGN(alignment) | MALLOCX_ZERO
+diff --git a/test/integration/posix_memalign.c b/test/integration/posix_memalign.c
+index e0df56f3..c5a6671d 100644
+--- a/test/integration/posix_memalign.c
++++ b/test/integration/posix_memalign.c
+@@ -34,7 +34,7 @@ TEST_BEGIN(test_oom_errors) {
+ 	size_t alignment, size;
+ 	void  *p;
+ 
+-#if LG_SIZEOF_PTR == 3
++#if TEST_LG_SIZEOF_WORD == 3
+ 	alignment = UINT64_C(0x8000000000000000);
+ 	size = UINT64_C(0x8000000000000000);
+ #else
+@@ -44,7 +44,7 @@ TEST_BEGIN(test_oom_errors) {
+ 	expect_d_ne(posix_memalign(&p, alignment, size), 0,
+ 	    "Expected error for posix_memalign(&p, %zu, %zu)", alignment, size);
+ 
+-#if LG_SIZEOF_PTR == 3
++#if TEST_LG_SIZEOF_WORD == 3
+ 	alignment = UINT64_C(0x4000000000000000);
+ 	size = UINT64_C(0xc000000000000001);
+ #else
+@@ -55,7 +55,7 @@ TEST_BEGIN(test_oom_errors) {
+ 	    "Expected error for posix_memalign(&p, %zu, %zu)", alignment, size);
+ 
+ 	alignment = 0x10LU;
+-#if LG_SIZEOF_PTR == 3
++#if TEST_LG_SIZEOF_WORD == 3
+ 	size = UINT64_C(0xfffffffffffffff0);
+ #else
+ 	size = 0xfffffff0LU;
+@@ -76,12 +76,19 @@ TEST_BEGIN(test_alignment_and_size) {
+ 		ps[i] = NULL;
+ 	}
+ 
+-	for (alignment = 8; alignment <= MAXALIGN; alignment <<= 1) {
++	/*
++	 * posix_memalign requires alignment to be a power-of-two multiple of
++	 * sizeof(void *).  On a conventional 64-bit target that minimum is 8; on
++	 * CHERI purecap sizeof(void *) == 16, so starting the sweep at 8 asks for
++	 * an alignment jemalloc correctly rejects with EINVAL.  Start at the real
++	 * minimum valid alignment (identical to the hard-coded 8 on native).
++	 */
++	for (alignment = sizeof(void *); alignment <= MAXALIGN; alignment <<= 1) {
+ 		total = 0;
+ 		for (size = 0; size < 3 * alignment && size < (1U << 31);
+ 		     size += ((size == 0)
+ 		             ? 1
+-		             : (alignment >> (LG_SIZEOF_PTR - 1)) - 1)) {
++		             : (alignment >> (TEST_LG_SIZEOF_WORD - 1)) - 1)) {
+ 			for (i = 0; i < NITER; i++) {
+ 				err = posix_memalign(&ps[i], alignment, size);
+ 				if (err) {
+diff --git a/test/integration/sdallocx.c b/test/integration/sdallocx.c
+index ec2fb938..0ac6ac59 100644
+--- a/test/integration/sdallocx.c
++++ b/test/integration/sdallocx.c
+@@ -21,7 +21,7 @@ TEST_BEGIN(test_alignment_and_size) {
+ 	for (alignment = 8; alignment <= MAXALIGN; alignment <<= 1) {
+ 		total = 0;
+ 		for (sz = 1; sz < 3 * alignment && sz < (1U << 31);
+-		     sz += (alignment >> (LG_SIZEOF_PTR - 1)) - 1) {
++		     sz += (alignment >> (TEST_LG_SIZEOF_WORD - 1)) - 1) {
+ 			for (i = 0; i < NITER; i++) {
+ 				nsz = nallocx(sz,
+ 				    MALLOCX_ALIGN(alignment) | MALLOCX_ZERO);
+diff --git a/test/integration/smallocx.c b/test/integration/smallocx.c
+index 186a6492..09a04b4c 100644
+--- a/test/integration/smallocx.c
++++ b/test/integration/smallocx.c
+@@ -165,7 +165,7 @@ TEST_BEGIN(test_oom) {
+ 	}
+ 	purge();
+ 
+-#if LG_SIZEOF_PTR == 3
++#if TEST_LG_SIZEOF_WORD == 3
+ 	expect_ptr_null(smallocx(0x8000000000000000ULL,
+ 	                    MALLOCX_ALIGN(0x8000000000000000ULL))
+ 	                    .ptr,
+@@ -252,7 +252,7 @@ TEST_BEGIN(test_alignment_and_size) {
+ 	for (alignment = 8; alignment <= MAXALIGN; alignment <<= 1) {
+ 		total = 0;
+ 		for (sz = 1; sz < 3 * alignment && sz < (1U << 31);
+-		     sz += (alignment >> (LG_SIZEOF_PTR - 1)) - 1) {
++		     sz += (alignment >> (TEST_LG_SIZEOF_WORD - 1)) - 1) {
+ 			for (i = 0; i < NITER; i++) {
+ 				nsz = nallocx(sz,
+ 				    MALLOCX_ALIGN(alignment) | MALLOCX_ZERO);
+diff --git a/test/unit/atomic.c b/test/unit/atomic.c
+index b4f59431..f0b905f5 100644
+--- a/test/unit/atomic.c
++++ b/test/unit/atomic.c
+@@ -179,7 +179,7 @@ typedef struct {							\
+ 
+ TEST_STRUCT(uint64_t, u64);
+ TEST_BEGIN(test_atomic_u64) {
+-#if !(LG_SIZEOF_PTR == 3 || LG_SIZEOF_INT == 3)
++#if !(TEST_LG_SIZEOF_WORD == 3 || LG_SIZEOF_INT == 3)
+ 	test_skip("64-bit atomic operations not supported");
+ #else
+ 	INTEGER_TEST_BODY(uint64_t, u64);
+diff --git a/test/unit/bit_util.c b/test/unit/bit_util.c
+index 986562d1..0c98388c 100644
+--- a/test/unit/bit_util.c
++++ b/test/unit/bit_util.c
+@@ -80,7 +80,15 @@ TEST_BEGIN(test_lg_ceil_floor) {
+ 		expect_lg_floor_range(i, lg_floor(i));
+ 		expect_lg_floor_range(i, LG_FLOOR(i));
+ 	}
+-	for (int i = 10; i < 8 * (1 << LG_SIZEOF_PTR) - 5; i++) {
++	/*
++	 * AP59/AP68: this sweeps bit positions of a size_t, so the bound is the
++	 * size_t WIDTH, not the pointer-storage width.  Under CHERI purecap
++	 * LG_SIZEOF_PTR==4 (16-byte capability) would run i up to 122 and shift
++	 * (size_t)1 past bit 63 — undefined, and it generates > 2**63 inputs that
++	 * overflow the lg_floor range check.  TEST_LG_SIZEOF_WORD is the size_t
++	 * width exponent (==3 everywhere size_t is 8 bytes), matching native.
++	 */
++	for (int i = 10; i < 8 * (1 << TEST_LG_SIZEOF_WORD) - 5; i++) {
+ 		for (size_t j = 0; j < (1 << 4); j++) {
+ 			size_t num1 = ((size_t)1 << i)
+ 			    - j * ((size_t)1 << (i - 4));
+diff --git a/test/unit/junk.c b/test/unit/junk.c
+index 80f51e15..0f0b01c8 100644
+--- a/test/unit/junk.c
++++ b/test/unit/junk.c
+@@ -73,13 +73,13 @@ TEST_BEGIN(test_junk_alloc_free) {
+ 	 * junk pathways don't touch interact with the allocation selection
+ 	 * mechanisms; but this is in fact the case.
+ 	 */
+-#if LG_SIZEOF_PTR == 3
++#if TEST_LG_SIZEOF_WORD == 3
+ 	    ,
+ 	    10 * 1000 * 1000
+ #endif
+ 	};
+ 	size_t lg_alignvals[] = {0, 4, 10, 15, 16, LG_PAGE
+-#if LG_SIZEOF_PTR == 3
++#if TEST_LG_SIZEOF_WORD == 3
+ 	    ,
+ 	    20, 24
+ #endif
+diff --git a/test/unit/pac_decay.c b/test/unit/pac_decay.c
+index fc9dc839..ffa4d03a 100644
+--- a/test/unit/pac_decay.c
++++ b/test/unit/pac_decay.c
+@@ -80,7 +80,14 @@ TEST_BEGIN(test_decay_ticks) {
+ 
+ 	/* posix_memalign(). */
+ 	tick0 = ticker_geom_read(decay_ticker);
+-	expect_d_eq(posix_memalign(&p, sizeof(size_t), large0), 0,
++	/*
++	 * posix_memalign requires a power-of-two multiple of sizeof(void *);
++	 * sizeof(size_t) (8) is below that minimum on CHERI purecap
++	 * (sizeof(void *) == 16) and is rejected with EINVAL, after which the
++	 * stale p is dereferenced and faults.  sizeof(void *) is the real
++	 * minimum alignment and equals the original sizeof(size_t) on native.
++	 */
++	expect_d_eq(posix_memalign(&p, sizeof(void *), large0), 0,
+ 	    "Unexpected posix_memalign() failure");
+ 	tick1 = ticker_geom_read(decay_ticker);
+ 	expect_u32_ne(
+@@ -89,7 +96,8 @@ TEST_BEGIN(test_decay_ticks) {
+ 
+ 	/* aligned_alloc(). */
+ 	tick0 = ticker_geom_read(decay_ticker);
+-	p = aligned_alloc(sizeof(size_t), large0);
++	/* sizeof(void *): minimum representable alignment under purecap (==8 native). */
++	p = aligned_alloc(sizeof(void *), large0);
+ 	expect_ptr_not_null(p, "Unexpected aligned_alloc() failure");
+ 	tick1 = ticker_geom_read(decay_ticker);
+ 	expect_u32_ne(
+diff --git a/test/unit/prng.c b/test/unit/prng.c
+index 20b8470e..8b2c0568 100644
+--- a/test/unit/prng.c
++++ b/test/unit/prng.c
+@@ -78,33 +78,41 @@ TEST_BEGIN(test_prng_lg_range_zu) {
+ 	size_t   ra, rb;
+ 	unsigned lg_range;
+ 
++	/*
++	 * AP59/AP68: the _zu PRNG operates on size_t, so its full lg_range is
++	 * the size_t WIDTH (3 + log2(sizeof(size_t))), not the pointer-storage
++	 * width.  Under CHERI purecap LG_SIZEOF_PTR==4 would compute a 128-bit
++	 * range, over-driving prng_lg_range_zu past its 64-bit domain and
++	 * shifting SIZE_T_MAX by 64 (undefined).  TEST_LG_SIZEOF_WORD==3 wherever
++	 * size_t is 8 bytes, matching native behavior exactly.
++	 */
+ 	sa = 42;
+-	ra = prng_lg_range_zu(&sa, ZU(1) << (3 + LG_SIZEOF_PTR));
++	ra = prng_lg_range_zu(&sa, ZU(1) << (3 + TEST_LG_SIZEOF_WORD));
+ 	sa = 42;
+-	rb = prng_lg_range_zu(&sa, ZU(1) << (3 + LG_SIZEOF_PTR));
++	rb = prng_lg_range_zu(&sa, ZU(1) << (3 + TEST_LG_SIZEOF_WORD));
+ 	expect_zu_eq(
+ 	    ra, rb, "Repeated generation should produce repeated results");
+ 
+ 	sb = 42;
+-	rb = prng_lg_range_zu(&sb, ZU(1) << (3 + LG_SIZEOF_PTR));
++	rb = prng_lg_range_zu(&sb, ZU(1) << (3 + TEST_LG_SIZEOF_WORD));
+ 	expect_zu_eq(
+ 	    ra, rb, "Equivalent generation should produce equivalent results");
+ 
+ 	sa = 42;
+-	ra = prng_lg_range_zu(&sa, ZU(1) << (3 + LG_SIZEOF_PTR));
+-	rb = prng_lg_range_zu(&sa, ZU(1) << (3 + LG_SIZEOF_PTR));
++	ra = prng_lg_range_zu(&sa, ZU(1) << (3 + TEST_LG_SIZEOF_WORD));
++	rb = prng_lg_range_zu(&sa, ZU(1) << (3 + TEST_LG_SIZEOF_WORD));
+ 	expect_zu_ne(ra, rb, "Full-width results must not immediately repeat");
+ 
+ 	sa = 42;
+-	ra = prng_lg_range_zu(&sa, ZU(1) << (3 + LG_SIZEOF_PTR));
+-	for (lg_range = (ZU(1) << (3 + LG_SIZEOF_PTR)) - 1; lg_range > 0;
++	ra = prng_lg_range_zu(&sa, ZU(1) << (3 + TEST_LG_SIZEOF_WORD));
++	for (lg_range = (ZU(1) << (3 + TEST_LG_SIZEOF_WORD)) - 1; lg_range > 0;
+ 	     lg_range--) {
+ 		sb = 42;
+ 		rb = prng_lg_range_zu(&sb, lg_range);
+ 		expect_zu_eq((rb & (SIZE_T_MAX << lg_range)), 0,
+ 		    "High order bits should be 0, lg_range=%u", lg_range);
+ 		expect_zu_eq(rb,
+-		    (ra >> ((ZU(1) << (3 + LG_SIZEOF_PTR)) - lg_range)),
++		    (ra >> ((ZU(1) << (3 + TEST_LG_SIZEOF_WORD)) - lg_range)),
+ 		    "Expected high order bits of full-width "
+ 		    "result, lg_range=%u",
+ 		    lg_range);
+diff --git a/test/unit/stats_print.c b/test/unit/stats_print.c
+index e611369c..3f66a985 100644
+--- a/test/unit/stats_print.c
++++ b/test/unit/stats_print.c
+@@ -153,7 +153,22 @@ parser_tokenize(parser_t *parser) {
+ 	    parser->pos, parser->len, "Position is past end of buffer");
+ 
+ 	while (state != STATE_ACCEPT) {
+-		char c = parser->buf[parser->pos];
++		/*
++		 * buf[parser->len] is always the terminating '\0'; valid indices
++		 * are 0..len.  The tokenizer can advance one position past the
++		 * nul (STATE_START reads '\0' -> STATE_EOI, increments pos, then
++		 * STATE_EOI re-enters the loop and reads buf[pos] one byte past
++		 * the terminator).  On a non-CHERI allocator that stray read lands
++		 * in the slab's unused slack and is harmless, but under faithful
++		 * CHERI spatial-safety narrowing the returned capability is bounded
++		 * to the usable size, so the over-read is a real out-of-bounds
++		 * access (CHERIBNDERR).  Positions beyond len are logically
++		 * end-of-input: synthesize '\0' rather than read past the buffer.
++		 * No tokenizer behavior changes -- STATE_EOI ignores this char,
++		 * and every valid index is still read from the buffer.
++		 */
++		char c = (parser->pos <= parser->len)
++		    ? parser->buf[parser->pos] : '\0';
+ 
+ 		switch (state) {
+ 		case STATE_START:

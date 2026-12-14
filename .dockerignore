@@ -1,0 +1,15 @@
+# Keep the cheri-linux base build context (now the repo root — see infra/base/Dockerfile) lean.
+# The base needs infra/ + projects/*/ recipe files (to bake library recipes) and nothing else.
+# Excluding _work/ is REQUIRED: it holds scratch clones including permission-restricted paths
+# (e.g. _work/postgres/.../pgdata) that would break the context tar. (.gitignore is not consulted
+# by Docker, so this must be maintained separately.)
+.git/
+_work/
+*.log
+test-results/
+guide/book/
+__pycache__/
+*.pyc
+.DS_Store
+*.swp
+.agent/settings.local.json
